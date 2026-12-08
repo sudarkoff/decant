@@ -285,7 +285,7 @@ function entry(raw, path, withAdded, errors) {
     errors.push(`${path} must be an object`);
     return null;
   }
-  const allowed = /* @__PURE__ */ new Set(["package", "reason", "advisory", ...withAdded ? ["added"] : []]);
+  const allowed = /* @__PURE__ */ new Set(["package", "reason", "advisory", ...withAdded ? ["added", "acceptVulnerabilities"] : []]);
   for (const k of Object.keys(raw)) if (!allowed.has(k)) errors.push(`${path}.${k} is not allowed`);
   const n = errors.length;
   const out = { package: "", reason: "" };
@@ -296,6 +296,11 @@ function entry(raw, path, withAdded, errors) {
   if (raw.advisory !== void 0) {
     if (typeof raw.advisory !== "string" || !ADVISORY_RE.test(raw.advisory)) errors.push(`${path}.advisory is not a valid advisory ID`);
     else out.advisory = raw.advisory;
+  }
+  if (withAdded && raw.acceptVulnerabilities !== void 0) {
+    if (raw.acceptVulnerabilities !== true) errors.push(`${path}.acceptVulnerabilities must be true (or left out)`);
+    else if (!out.package.startsWith("docker:")) errors.push(`${path}.acceptVulnerabilities applies to docker images only`);
+    else out.acceptVulnerabilities = true;
   }
   if (withAdded) {
     if (typeof raw.added !== "string" || !isRealDate(raw.added)) errors.push(`${path}.added must be a real date in YYYY-MM-DD form`);
@@ -3308,7 +3313,12 @@ async function dockerGate(o) {
       const v = grypeVerdict(res);
       await client.putVerdict({ package: id, scanner: "grype", scannerVersion: GRYPE_VERSION, result: v.result, details: v.details });
       row.grype = res.failing.length ? `${res.failing.length} fixable High/Critical` : res.unfixed.length ? `${res.unfixed.length} High/Critical, no fix` : "clean";
-      if (res.failing.length) row.problems.push(`vulnerable: ${findingList(res.failing)}`);
+      if (res.failing.length) {
+        if (d.allowed && o.acceptVulns?.has(id)) {
+          row.notes.push(`vulnerabilities accepted by policy: ${findingList(res.failing)}`);
+          warning(`${row.image}: ${res.failing.length} fixable High/Critical finding(s) accepted by an allow entry`);
+        } else row.problems.push(`vulnerable: ${findingList(res.failing)}`);
+      }
       if (res.unfixed.length) {
         row.notes.push(`no fix yet: ${findingList(res.unfixed)}`);
         warning(`${row.image}: ${res.unfixed.length} High/Critical finding(s) with no fix yet`);
@@ -3671,6 +3681,7 @@ async function run3({ deps, inputs }) {
   if (!SEVERITIES.includes(inputs.failOn)) return stop(`fail-on must be one of ${SEVERITIES.join(", ")}`);
   const failOn = inputs.failOn;
   let cooldownDays = 7;
+  const acceptVulns = /* @__PURE__ */ new Set();
   const policyFile = join5(wd, inputs.policyPath);
   if (await deps.fs.exists(policyFile)) {
     let parsed;
@@ -3682,6 +3693,10 @@ async function run3({ deps, inputs }) {
     if (!parsed.ok) return stop(`invalid policy:
 ${parsed.errors.map((m) => `- ${m}`).join("\n")}`);
     cooldownDays = parsed.policy.cooldownDays;
+    for (const a of parsed.policy.allow) {
+      const p = a.acceptVulnerabilities ? parsePackageId(a.package) : null;
+      if (p) acceptVulns.add(formatPackageId(p));
+    }
   }
   const ref = `pr-${n}`;
   const gh = github(deps.fetch, inputs.githubToken, env.GITHUB_REPOSITORY ?? "", {
@@ -3832,7 +3847,7 @@ ${parsed.errors.map((m) => `- ${m}`).join("\n")}`);
       if (gdResult !== "clean" && r.findings.length) r.notes.push(`GuardDog: ${r.findings.map((f) => `${safe5(f.rule)}${count(f)}`).join(", ")}`);
       if (gdResult === "flagged") r.flagged = true;
     }
-    const gate = await dockerGate({ deps, wd, baseSha, ref, client });
+    const gate = await dockerGate({ deps, wd, baseSha, ref, client, acceptVulns });
     if (gate.fatal) return stop(gate.fatal);
     const imageRows = gate.rows;
     let imageNote = "";

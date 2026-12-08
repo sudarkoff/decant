@@ -54,6 +54,8 @@ export type GateOpts = {
   baseSha: string;
   ref: string;
   client: DecantClient;
+  /** Image ids (`docker:name@digest`) whose allow entry also accepts their known vulnerabilities. */
+  acceptVulns?: ReadonlySet<string>;
 };
 
 /** Dockerfiles that differ from base (relative to wd); symlinked ones count as changed. */
@@ -186,7 +188,13 @@ export async function dockerGate(o: GateOpts): Promise<{ rows: ImageRow[]; fatal
       const v = grypeVerdict(res);
       await client.putVerdict({ package: id, scanner: 'grype', scannerVersion: GRYPE_VERSION, result: v.result, details: v.details });
       row.grype = res.failing.length ? `${res.failing.length} fixable High/Critical` : res.unfixed.length ? `${res.unfixed.length} High/Critical, no fix` : 'clean';
-      if (res.failing.length) row.problems.push(`vulnerable: ${findingList(res.failing)}`);
+      if (res.failing.length) {
+        // Accepted only when decant also confirms the allow entry (synced, so on main or this PR's overlay).
+        if (d.allowed && o.acceptVulns?.has(id)) {
+          row.notes.push(`vulnerabilities accepted by policy: ${findingList(res.failing)}`);
+          warning(`${row.image}: ${res.failing.length} fixable High/Critical finding(s) accepted by an allow entry`);
+        } else row.problems.push(`vulnerable: ${findingList(res.failing)}`);
+      }
       if (res.unfixed.length) {
         row.notes.push(`no fix yet: ${findingList(res.unfixed)}`);
         warning(`${row.image}: ${res.unfixed.length} High/Critical finding(s) with no fix yet`);

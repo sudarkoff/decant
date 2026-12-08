@@ -7,6 +7,11 @@ export interface AllowEntry {
   reason: string;
   advisory?: string;
   added: string;
+  /**
+   * Docker images only: also accept the image's known High/Critical vulnerabilities, fixable ones
+   * included, so the PR gate reports them instead of failing. Applies to this exact digest only.
+   */
+  acceptVulnerabilities?: true;
 }
 export interface BlockEntry {
   package: string;
@@ -41,15 +46,15 @@ function isRealDate(s: string): boolean {
   return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
 }
 
-function entry(raw: unknown, path: string, withAdded: boolean, errors: string[]): { package: string; reason: string; advisory?: string; added?: string } | null {
+function entry(raw: unknown, path: string, withAdded: boolean, errors: string[]): { package: string; reason: string; advisory?: string; added?: string; acceptVulnerabilities?: true } | null {
   if (!isObj(raw)) {
     errors.push(`${path} must be an object`);
     return null;
   }
-  const allowed = new Set(['package', 'reason', 'advisory', ...(withAdded ? ['added'] : [])]);
+  const allowed = new Set(['package', 'reason', 'advisory', ...(withAdded ? ['added', 'acceptVulnerabilities'] : [])]);
   for (const k of Object.keys(raw)) if (!allowed.has(k)) errors.push(`${path}.${k} is not allowed`);
   const n = errors.length;
-  const out: { package: string; reason: string; advisory?: string; added?: string } = { package: '', reason: '' };
+  const out: { package: string; reason: string; advisory?: string; added?: string; acceptVulnerabilities?: true } = { package: '', reason: '' };
   if (typeof raw.package !== 'string' || parsePackageId(raw.package) === null) errors.push(`${path}.package must be a package ID like npm:name@1.0.0 (images: docker:docker.io/library/node@sha256:<64 hex>)`);
   else out.package = raw.package;
   if (typeof raw.reason !== 'string' || raw.reason === '') errors.push(`${path}.reason must be a non-empty string`);
@@ -57,6 +62,11 @@ function entry(raw: unknown, path: string, withAdded: boolean, errors: string[])
   if (raw.advisory !== undefined) {
     if (typeof raw.advisory !== 'string' || !ADVISORY_RE.test(raw.advisory)) errors.push(`${path}.advisory is not a valid advisory ID`);
     else out.advisory = raw.advisory;
+  }
+  if (withAdded && raw.acceptVulnerabilities !== undefined) {
+    if (raw.acceptVulnerabilities !== true) errors.push(`${path}.acceptVulnerabilities must be true (or left out)`);
+    else if (!out.package.startsWith('docker:')) errors.push(`${path}.acceptVulnerabilities applies to docker images only`);
+    else out.acceptVulnerabilities = true;
   }
   if (withAdded) {
     if (typeof raw.added !== 'string' || !isRealDate(raw.added)) errors.push(`${path}.added must be a real date in YYYY-MM-DD form`);

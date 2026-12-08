@@ -46,6 +46,17 @@ describe('parsePolicy', () => {
     });
     expect(r.ok).toBe(true);
   });
+  it('acceptVulnerabilities: true on docker allow entries only', () => {
+    const D = `sha256:${'a'.repeat(64)}`;
+    const a = (pkg: string, v: unknown) => ({ project: 'p', allow: [{ package: pkg, reason: 'r', added: '2026-12-08', acceptVulnerabilities: v }] });
+    const ok = parsePolicy(a(`docker:docker.io/library/golang@${D}`, true));
+    expect(ok.ok && ok.policy.allow[0]!.acceptVulnerabilities).toBe(true);
+    expect(parsePolicy(a(`docker:docker.io/library/golang@${D}`, false))).toEqual({ ok: false, errors: ['allow[0].acceptVulnerabilities must be true (or left out)'] });
+    expect(parsePolicy(a('npm:x@1.0.0', true))).toEqual({ ok: false, errors: ['allow[0].acceptVulnerabilities applies to docker images only'] });
+    const blocked = parsePolicy({ project: 'p', block: [{ package: `docker:docker.io/library/golang@${D}`, reason: 'r', acceptVulnerabilities: true }] });
+    expect(blocked).toEqual({ ok: false, errors: ['block[0].acceptVulnerabilities is not allowed'] });
+  });
+
   it('rejects bad package ids and dates', () => {
     expect(parsePolicy({ project: 't', block: [{ package: 'nope', reason: 'r' }] }).ok).toBe(false);
     for (const added of ['2026-02-30', '2026-1-1', 'x']) {

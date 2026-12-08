@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { formatPackageId } from '../../../src/ids';
+import { formatPackageId, parsePackageId } from '../../../src/ids';
 import { parsePolicy, SEVERITIES, type Severity } from '../../../src/policy/schema';
 import { decant, type DecantClient, type Verdict, type VerdictResult } from '../decant-client';
 import { changedDockerfiles, dockerGate, otherImageFiles, renderImages, type ImageRow } from '../docker-gate';
@@ -219,6 +219,7 @@ export async function run({ deps, inputs }: ModeCtx): Promise<number> {
   const failOn = inputs.failOn as Severity;
 
   let cooldownDays = 7;
+  const acceptVulns = new Set<string>();
   const policyFile = join(wd, inputs.policyPath);
   if (await deps.fs.exists(policyFile)) {
     let parsed;
@@ -229,6 +230,10 @@ export async function run({ deps, inputs }: ModeCtx): Promise<number> {
     }
     if (!parsed.ok) return stop(`invalid policy:\n${parsed.errors.map((m) => `- ${m}`).join('\n')}`);
     cooldownDays = parsed.policy.cooldownDays;
+    for (const a of parsed.policy.allow) {
+      const p = a.acceptVulnerabilities ? parsePackageId(a.package) : null;
+      if (p) acceptVulns.add(formatPackageId(p));
+    }
   }
 
   const ref = `pr-${n}`;
@@ -396,7 +401,7 @@ export async function run({ deps, inputs }: ModeCtx): Promise<number> {
     }
 
     // 3b. Base images in changed Dockerfiles.
-    const gate = await dockerGate({ deps, wd, baseSha, ref, client });
+    const gate = await dockerGate({ deps, wd, baseSha, ref, client, acceptVulns });
     if (gate.fatal) return stop(gate.fatal);
     const imageRows = gate.rows;
     let imageNote = '';
