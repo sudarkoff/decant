@@ -835,6 +835,30 @@ describe('scan: base images', () => {
     expect(h.puts.find((p) => (p as { package: string }).package === `docker:${NODE}@${DG}`)).toMatchObject({ result: 'flagged' });
   });
 
+  it('acceptVulnerabilities on an allow entry reports that digest’s fixable findings instead of failing, only when decant confirms the allow', async () => {
+    const policy = (accept: boolean) =>
+      JSON.stringify({
+        project: 'app',
+        allow: [{ package: `docker:${NODE}@${DG}`, reason: 'builder stage only', added: '2026-12-08', ...(accept ? { acceptVulnerabilities: true } : {}) }],
+      });
+    const world = (accept: boolean, allowed: boolean): Partial<World> => ({
+      extraFiles: { '/w/Dockerfile': `FROM node@${DG}\n`, '/w/decant.json': policy(accept) },
+      decisions: { [`${NODE}@${DG}`]: { decision: 'allow', allowed } },
+      grypeOut: { [`${NODE}@${DG}`]: { matches: [vuln('CVE-2026-1', 'Critical', 'openssl', ['3.0.15'])] } },
+    });
+    const ok = docker('', undefined, world(true, true));
+    expect(await ok.run()).toBe(0);
+    expect(ok.summary()).toContain('✅ vulnerabilities accepted by policy: CVE-2026-1 (openssl 1.0 → 3.0.15)');
+    expect(ok.log()).toContain('accepted by an allow entry');
+    expect(ok.puts.find((x) => (x as { package: string }).package === `docker:${NODE}@${DG}`)).toMatchObject({ result: 'flagged' });
+    // Without the flag, or when decant has not confirmed the allow entry, it still fails.
+    for (const [accept, allowed] of [[false, true], [true, false]] as const) {
+      const h = docker('', undefined, world(accept, allowed));
+      expect(await h.run()).toBe(1);
+      expect(h.summary()).toContain('❌ vulnerable: CVE-2026-1 (openssl 1.0 → 3.0.15)');
+    }
+  });
+
   it('COPY --from and RUN --mount from= images are gated like FROM; stage references are not', async () => {
     const h = docker(
       [`FROM node@${DG} AS build`, 'COPY --from=build /a /b', 'COPY --from=nginx:1.27 /etc/nginx /etc/nginx', `RUN --mount=type=bind,from=node:20@${DG2},target=/t true`].join('\n'),

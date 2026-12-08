@@ -27,10 +27,11 @@
         "required": ["package", "reason", "added"],
         "additionalProperties": false,
         "properties": {
-          "package": { "type": "string", "pattern": "^(npm|go):.+@.+$" },
+          "package": { "type": "string", "pattern": "^(npm|go|docker):.+@.+$" },
           "reason": { "type": "string", "minLength": 1 },
           "advisory": { "$ref": "#/$defs/advisory" },
-          "added": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "format": "date" }
+          "added": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$", "format": "date" },
+          "acceptVulnerabilities": { "const": true, "description": "Docker images only: accept this exact digest's known High/Critical vulnerabilities (the PR gate reports them instead of failing)." }
         }
       }
     },
@@ -42,7 +43,7 @@
         "required": ["package", "reason"],
         "additionalProperties": false,
         "properties": {
-          "package": { "type": "string", "pattern": "^(npm|go):.+@.+$" },
+          "package": { "type": "string", "pattern": "^(npm|go|docker):.+@.+$" },
           "reason": { "type": "string", "minLength": 1 },
           "advisory": { "$ref": "#/$defs/advisory" }
         }
