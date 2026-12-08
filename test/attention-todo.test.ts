@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { findingsOf, imageLabel, imageUrl, lowestFixed, packageUrl, todoFor } from '../src/dashboard/attention';
+import { findingsOf, imageLabel, imageSummary, imageUrl, lowestFixed, packageUrl, todoFor } from '../src/dashboard/attention';
 
 const SEC_PRS = 'https://github.com/acme/web-app/pulls?q=is%3Apr+is%3Aopen+label%3Adecant%3Asecurity';
 const FAILING_PRS = 'https://github.com/acme/web-app/pulls?q=is%3Apr+is%3Aopen+status%3Afailure';
@@ -178,22 +178,34 @@ describe('docker images', () => {
     expect(imageLabel('ghcr.io/acme/api', D)).toBe('ghcr.io/acme/api@sha256:0123456789ab');
   });
 
-  it('docker vuln with a fixed OS package: security PR, advisory, image page', () => {
-    const t = todoFor({ kind: 'vuln', eco: 'docker', name: 'docker.io/library/node', version: D, advisory: 'CVE-2026-1111', fixed: '3.0.15-1', fixedPackage: 'openssl', repo: 'acme/web-app' });
+  it('imageSummary: counts (capped reads as 100+), fixable, and critical-and-fixable first', () => {
+    const v = (id: string, severity: 'critical' | 'high', fixed: string[]) => ({ id, severity, package: 'p', version: '1', fixed });
+    const many = Array.from({ length: 100 }, (_, k) => v(`CVE-H-${k}`, 'high', k < 40 ? ['2'] : []));
+    const s = imageSummary([v('CVE-C-nofix', 'critical', []), ...many, v('CVE-C-fix', 'critical', ['2'])]);
+    expect(s.top).toBe('critical');
+    expect(s.fixable).toBe(41);
+    expect(s.detail).toBe('critical: 2 critical, 100+ high; 41 have a fix');
+    expect(s.findings.map((f) => f.rule).slice(0, 3)).toEqual(['CVE-C-fix', 'CVE-C-nofix', 'CVE-H-0']);
+    expect(s.findings).toHaveLength(6);
+    expect(imageSummary([v('a', 'high', [])]).detail).toBe('high: 1 high; none fixed yet');
+    expect(imageSummary([v('a', 'high', ['2'])]).detail).toBe('high: 1 high; all have a fix');
+  });
+
+  it('image with fixable findings: repin, security PRs, image page', () => {
+    const t = todoFor({ kind: 'image', eco: 'docker', name: 'docker.io/library/node', version: D, fixable: 3, repo: 'acme/web-app' });
     expect(t.todo).toBe(
-      'Fixed in `openssl` `3.0.15-1`. The daily security PR bumps the image digest once a newer one with the fix has cleared the cooldown; if the tag has none yet, move to a newer tag.',
+      'Move the `FROM` to a newer tag (a supported language version or base release): the daily security PR only repins within the same tag, which fixes these only when the tag itself was rebuilt with the fixes.',
     );
     expect(t.links).toEqual([
       { label: 'Open security PRs', url: SEC_PRS },
-      { label: 'Advisory', url: 'https://osv.dev/vulnerability/CVE-2026-1111' },
       { label: 'View on Docker Hub', url: 'https://hub.docker.com/_/node' },
     ]);
   });
 
-  it('docker vuln without a fix, and docker items on an unknown registry get no image link', () => {
-    const t = todoFor({ kind: 'vuln', eco: 'docker', name: 'quay.io/acme/api', version: D, advisory: 'CVE-2026-2222', fixed: null, repo: null });
-    expect(t.todo).toBe('No fixed package yet. Nothing to do now: decant re-scans the image daily and this card updates when a fix ships.');
-    expect(t.links).toEqual([{ label: 'Advisory', url: 'https://osv.dev/vulnerability/CVE-2026-2222' }]);
+  it('image with nothing fixable, and docker items on an unknown registry get no image link', () => {
+    const t = todoFor({ kind: 'image', eco: 'docker', name: 'quay.io/acme/api', version: D, fixable: 0, repo: null });
+    expect(t.todo).toBe('No fixed packages yet. Nothing to do now: decant re-scans the image daily and this card updates when fixes ship.');
+    expect(t.links).toEqual([]);
     expect(todoFor({ kind: 'blocked', eco: 'docker', name: 'quay.io/acme/api', version: D }).links).toEqual([]);
     expect(todoFor({ kind: 'blocked', eco: 'docker', name: 'ghcr.io/acme/api', version: D }).links).toEqual([
       { label: 'View on GitHub', url: 'https://github.com/acme/api/pkgs/container/api' },

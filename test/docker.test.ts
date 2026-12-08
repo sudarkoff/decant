@@ -310,8 +310,9 @@ describe('docker verdicts', () => {
       .bind(NODE, `sha256:${'4'.repeat(64)}`)
       .run();
     const { attention } = await import('../src/dashboard/attention');
-    const open = (await attention(e, 'dka', 30, clock)).open.map((i) => i.key);
-    expect(open).toContain(`vuln:CVE-2026-4242:docker:${id.slice('docker:'.length)}:dka`);
+    const open = (await attention(e, 'dka', 30, clock)).open;
+    const img = open.find((i) => i.key === `vuln:image:docker:${id.slice('docker:'.length)}:dka`);
+    expect(img?.findings?.map((f) => f.rule)).toEqual(['CVE-2026-4242']);
   });
 
   it('merges legacy string details (GuardDog rule names) too', async () => {
