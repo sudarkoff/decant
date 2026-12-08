@@ -128,6 +128,13 @@ const BODY = String.raw`
     </div>
   </header>
 
+  <section class="card" aria-labelledby="h-activity">
+    <h2 id="h-activity">Activity</h2>
+    <div id="activity" class="body"></div>
+    <svg id="chart" class="chart" role="img" aria-labelledby="chart-desc" hidden><desc id="chart-desc">Requests per day by outcome</desc></svg>
+    <div id="chart-axis" class="axis" hidden></div>
+  </section>
+
   <section aria-labelledby="h-attention">
     <h2 id="h-attention">Needs attention<span id="attention-count"></span></h2>
     <div id="attention" class="body" aria-live="polite"></div>
@@ -143,13 +150,6 @@ const BODY = String.raw`
     <section class="card" aria-labelledby="h-security"><h2 id="h-security">Security</h2><div id="security" class="body"></div></section>
     <section class="card" aria-labelledby="h-freshness"><h2 id="h-freshness">Freshness</h2><div id="freshness" class="body"></div></section>
   </div>
-
-  <section class="card" aria-labelledby="h-activity">
-    <h2 id="h-activity">Activity</h2>
-    <div id="activity" class="body"></div>
-    <svg id="chart" class="chart" role="img" aria-labelledby="chart-desc" hidden><desc id="chart-desc">Requests per day by outcome</desc></svg>
-    <div id="chart-axis" class="axis" hidden></div>
-  </section>
 
   <section class="card" aria-labelledby="h-packages">
     <div class="head">
