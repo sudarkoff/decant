@@ -133,19 +133,23 @@ const BODY = String.raw`
     <div id="attention" class="body" aria-live="polite"></div>
   </section>
 
+  <section class="card" aria-labelledby="h-resolved">
+    <h2 id="h-resolved">Recently resolved</h2>
+    <p class="muted">An item resolves when its cause is gone. That includes the package simply having no installs in the last 30 days, not only a fix.</p>
+    <div id="resolved" class="body"></div>
+  </section>
+
+  <div class="grid">
+    <section class="card" aria-labelledby="h-security"><h2 id="h-security">Security</h2><div id="security" class="body"></div></section>
+    <section class="card" aria-labelledby="h-freshness"><h2 id="h-freshness">Freshness</h2><div id="freshness" class="body"></div></section>
+  </div>
+
   <section class="card" aria-labelledby="h-activity">
     <h2 id="h-activity">Activity</h2>
     <div id="activity" class="body"></div>
     <svg id="chart" class="chart" role="img" aria-labelledby="chart-desc" hidden><desc id="chart-desc">Requests per day by outcome</desc></svg>
     <div id="chart-axis" class="axis" hidden></div>
   </section>
-
-  <div class="grid">
-    <section class="card" aria-labelledby="h-security"><h2 id="h-security">Security</h2><div id="security" class="body"></div></section>
-    <section class="card" aria-labelledby="h-freshness"><h2 id="h-freshness">Freshness</h2><div id="freshness" class="body"></div></section>
-    <section class="card" aria-labelledby="h-uptime"><h2 id="h-uptime">Uptime</h2><div id="uptime" class="body"></div></section>
-    <section class="card" aria-labelledby="h-policy"><h2 id="h-policy">Policy</h2><div id="policy" class="body"></div></section>
-  </div>
 
   <section class="card" aria-labelledby="h-packages">
     <div class="head">
@@ -160,11 +164,10 @@ const BODY = String.raw`
     </div>
   </section>
 
-  <section class="card" aria-labelledby="h-resolved">
-    <h2 id="h-resolved">Recently resolved</h2>
-    <p class="muted">An item resolves when its cause is gone. That includes the package simply having no installs in the last 30 days, not only a fix.</p>
-    <div id="resolved" class="body"></div>
-  </section>
+  <div class="grid">
+    <section class="card" aria-labelledby="h-uptime"><h2 id="h-uptime">Uptime</h2><div id="uptime" class="body"></div></section>
+    <section class="card" aria-labelledby="h-policy"><h2 id="h-policy">Policy</h2><div id="policy" class="body"></div></section>
+  </div>
 </div>
 `;
 
