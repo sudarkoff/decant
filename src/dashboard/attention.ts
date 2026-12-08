@@ -129,11 +129,10 @@ export function findingsOf(details: unknown): Finding[] {
 
 type Pkg = { eco: Ecosystem; name: string; version: string };
 export type TodoInput =
-  /**
-   * fixedKnown false: the advisory's fixed versions were not looked up yet (rows stored before 0007).
-   * fixedPackage: docker only, the OS package in the image that `fixed` is a version of.
-   */
-  | ({ kind: 'vuln'; advisory: string; fixed: string | null; fixedKnown?: boolean; fixedPackage?: string; repo: string | null } & Pkg)
+  /** fixedKnown false: the advisory's fixed versions were not looked up yet (rows stored before 0007). */
+  | ({ kind: 'vuln'; advisory: string; fixed: string | null; fixedKnown?: boolean; repo: string | null } & Pkg)
+  /** An image's Grype findings, as one item: fixable is how many have a fixed OS package. */
+  | ({ kind: 'image'; fixable: number; repo: string | null } & Pkg)
   /** noFindings: the verdict recorded no rule details (older action, or another writer). */
   | ({ kind: 'flagged'; notScanned: boolean; noFindings?: boolean; repo: string | null } & Pkg)
   | ({ kind: 'malicious'; advisories: string[] } & Pkg)
@@ -145,20 +144,20 @@ export type TodoInput =
 export function todoFor(i: TodoInput): { todo: string; links: Link[] } {
   const some = (...l: (Link | null)[]) => l.filter((x): x is Link => x !== null);
   switch (i.kind) {
-    case 'vuln':
-      if (i.eco === 'docker') {
-        const image = packageLink(i.eco, i.name, i.version);
-        if (i.fixed === null) {
-          return {
-            todo: 'No fixed package yet. Nothing to do now: decant re-scans the image daily and this card updates when a fix ships.',
-            links: some(advisoryLink(i.advisory), image),
-          };
-        }
+    case 'image': {
+      const image = packageLink(i.eco, i.name, i.version);
+      if (i.fixable === 0) {
         return {
-          todo: `Fixed in \`${i.fixedPackage ?? '?'}\` \`${i.fixed}\`. The daily security PR bumps the image digest once a newer one with the fix has cleared the cooldown; if the tag has none yet, move to a newer tag.`,
-          links: some(prLink(i.repo, 'Open security PRs', 'is%3Apr+is%3Aopen+label%3Adecant%3Asecurity'), advisoryLink(i.advisory), image),
+          todo: 'No fixed packages yet. Nothing to do now: decant re-scans the image daily and this card updates when fixes ship.',
+          links: some(image),
         };
       }
+      return {
+        todo: 'Move the `FROM` to a newer tag (a supported language version or base release): the daily security PR only repins within the same tag, which fixes these only when the tag itself was rebuilt with the fixes.',
+        links: some(prLink(i.repo, 'Open security PRs', 'is%3Apr+is%3Aopen+label%3Adecant%3Asecurity'), image),
+      };
+    }
+    case 'vuln':
       if (i.fixed === null && i.fixedKnown === false) {
         return {
           todo: 'decant has not looked up a fixed version yet (it will within a day). The advisory lists the fixed versions.',
@@ -254,7 +253,8 @@ function titleFor(key: string): { kind: Kind; title: string } {
       return { kind, title: `${pkgOf(rest)} was flagged by a scanner` };
     case 'vuln': {
       const id = rest.slice(0, rest.indexOf(':'));
-      return { kind, title: `${pkgOf(rest.slice(id.length + 1))} has ${id}` };
+      const what = id === IMAGE_VULNS ? 'high or critical vulnerabilities' : id;
+      return { kind, title: `${pkgOf(rest.slice(id.length + 1))} has ${what}` };
     }
     case 'conflict':
       return { kind, title: `${shortPkg(rest)} was republished upstream` };
@@ -268,6 +268,28 @@ function titleFor(key: string): { kind: Kind; title: string } {
 const GRYPE = 'grype';
 const ADVISORY_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/;
 type ImageVuln = { id: string; severity: 'critical' | 'high'; package: string; version: string; fixed: string[] };
+/** The advisory slot of an image's one vuln key (`vuln:image:<image id>:<project>`); no advisory id is this. */
+const IMAGE_VULNS = 'image';
+
+/**
+ * One card's worth of an image's findings: the detail line (led by the top severity, which the page
+ * reads), how many have a fix, and the most pressing few (critical first, fixable first) as findings.
+ * The action stores at most 100 findings per scan, so 100 reads as "100+".
+ */
+export function imageSummary(vulns: ImageVuln[]): { top: 'critical' | 'high'; fixable: number; detail: string; findings: Finding[] } {
+  const crit = vulns.filter((v) => v.severity === 'critical').length;
+  const fixable = vulns.filter((v) => v.fixed.length > 0).length;
+  const top = crit > 0 ? 'critical' : 'high';
+  const n = (k: number) => (k >= 100 ? '100+' : String(k));
+  const counts = [crit ? `${n(crit)} critical` : '', vulns.length - crit ? `${n(vulns.length - crit)} high` : ''].filter(Boolean).join(', ');
+  const fix = fixable === 0 ? 'none fixed yet' : fixable === vulns.length ? 'all have a fix' : fixable === 1 ? '1 has a fix' : `${n(fixable)} have a fix`;
+  const order = (v: ImageVuln) => (v.severity === 'critical' ? 0 : 2) + (v.fixed.length ? 0 : 1);
+  const findings = [...vulns]
+    .sort((a, b) => order(a) - order(b))
+    .slice(0, MAX_FINDINGS)
+    .map((v) => ({ rule: v.id, note: clipTo(`${v.severity}: ${v.package} ${v.version}${v.fixed[0] !== undefined ? `, fixed in ${v.fixed[0]}` : ', no fix yet'}`, FINDING_MAX) }));
+  return { top, fixable, detail: `${top}: ${counts}; ${fix}`, findings };
+}
 
 /**
  * The High and Critical findings in a Grype verdict's `details` (the action's {id, severity, package,
@@ -428,11 +450,10 @@ async function currentItems(env: Env, project: string, now: Date): Promise<Curre
           });
           add({ key: `vuln:${vid}:${id}:${p}`, project: p, kind: 'vuln', detail: clip(summary ? `${s}: ${summary}` : s), rank: RANK[s], ...todo });
         }
-        for (const v of imageVulns) {
-          const fixed = v.fixed[0] ?? null;
-          const todo = todoFor({ kind: 'vuln', ...pkg, advisory: v.id, fixed, fixedPackage: v.package, repo });
-          const detail = `${v.severity}: ${v.package} ${v.version}${fixed !== null ? ` (fixed in ${fixed})` : ' (no fix yet)'}`;
-          add({ key: `vuln:${v.id}:${id}:${p}`, project: p, kind: 'vuln', detail: clip(detail), rank: RANK[v.severity], ...todo });
+        if (imageVulns.length) {
+          const s = imageSummary(imageVulns);
+          const todo = todoFor({ kind: 'image', ...pkg, fixable: s.fixable, repo });
+          add({ key: `vuln:${IMAGE_VULNS}:${id}:${p}`, project: p, kind: 'vuln', detail: clip(s.detail), rank: RANK[s.top], ...todo, findings: s.findings });
         }
         if (flaggedBy.length) {
           const todo = todoFor({ kind: 'flagged', ...pkg, notScanned, noFindings: findings.length === 0, repo });

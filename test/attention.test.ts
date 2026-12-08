@@ -181,16 +181,17 @@ describe('attention items', () => {
     await gblock(['docker', NODE, D, 'operator', 'pulled']);
     const r = await attention(e, 'web', 30, NOW);
     const by = Object.fromEntries(r.open.map((i) => [i.key, i]));
-    expect(Object.keys(by).sort()).toEqual([
-      `blocked:docker:${NODE}@${D}:web`,
-      `vuln:CVE-2026-1111:docker:${NODE}@${D}:web`,
-      `vuln:CVE-2026-2222:docker:${NODE}@${D}:web`,
+    const IMG = `vuln:image:docker:${NODE}@${D}:web`;
+    expect(Object.keys(by).sort()).toEqual([`blocked:docker:${NODE}@${D}:web`, IMG]);
+    const img = by[IMG]!;
+    expect(img.title).toBe('node@sha256:0123456789ab has high or critical vulnerabilities');
+    expect(img.detail).toBe('critical: 1 critical, 1 high; 1 has a fix');
+    expect(img.findings).toEqual([
+      { rule: 'CVE-2026-1111', note: 'critical: openssl 3.0.11-1, fixed in 3.0.15-1' },
+      { rule: 'CVE-2026-2222', note: 'high: zlib 1.2.13, no fix yet' },
     ]);
-    const crit = by[`vuln:CVE-2026-1111:docker:${NODE}@${D}:web`]!;
-    expect(crit.title).toBe('node@sha256:0123456789ab has CVE-2026-1111');
-    expect(crit.detail).toBe('critical: openssl 3.0.11-1 (fixed in 3.0.15-1)');
-    expect(crit.links.map((l) => l.url)).toContain('https://hub.docker.com/_/node');
-    expect(by[`vuln:CVE-2026-2222:docker:${NODE}@${D}:web`]!.todo).toMatch(/^No fixed package yet/);
+    expect(img.todo).toMatch(/^Move the `FROM` to a newer tag/);
+    expect(img.links.map((l) => l.url)).toContain('https://hub.docker.com/_/node');
     expect(by[`blocked:docker:${NODE}@${D}:web`]!.title).toBe('node@sha256:0123456789ab is blocked');
 
     // Removed from main: the items resolve, and the resolved titles read the same.
@@ -198,8 +199,7 @@ describe('attention items', () => {
     const after = await attention(e, 'web', 30, NOW);
     expect(after.open).toEqual([]);
     expect(after.resolved.map((i) => i.title).sort()).toEqual([
-      'node@sha256:0123456789ab has CVE-2026-1111',
-      'node@sha256:0123456789ab has CVE-2026-2222',
+      'node@sha256:0123456789ab has high or critical vulnerabilities',
       'node@sha256:0123456789ab is blocked',
     ]);
   });
@@ -219,7 +219,7 @@ describe('attention items', () => {
       [D2, JSON.stringify([{ id: 'CVE-2026-4444', severity: 'Critical', package: 'glibc', version: '2.36', fixed: ['2.36-9'] }])],
     );
     const keysNow = keys((await attention(e, 'web', 30, NOW)).open).sort();
-    expect(keysNow).toEqual([`flagged:docker:docker.io/library/node@${D}:web`, `vuln:CVE-2026-4444:docker:docker.io/library/node@${D2}:web`]);
+    expect(keysNow).toEqual([`flagged:docker:docker.io/library/node@${D}:web`, `vuln:image:docker:docker.io/library/node@${D2}:web`]);
   });
 
   it('a malicious verdict is malicious, and its verdict block does not also emit blocked', async () => {
