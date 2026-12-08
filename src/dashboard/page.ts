@@ -86,6 +86,14 @@ ul.plain { list-style: none; margin: 0; padding: 0; display: flex; flex-directio
 .links { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 14px; }
 .links a { color: var(--accent); text-decoration: none; font-weight: 500; }
 .links a:hover { text-decoration: underline; }
+.tabs { display: flex; flex-wrap: wrap; gap: 4px; border-bottom: 1px solid var(--border); margin-bottom: -8px; }
+.tabs a { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 14px; margin-bottom: -1px;
+  color: var(--muted); font-weight: 600; text-decoration: none; border-bottom: 2px solid transparent; }
+.tabs a:hover { color: var(--text); }
+.tabs a[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); }
+.badge { font-size: 12px; font-weight: 600; line-height: 1; padding: 4px 8px; border-radius: 999px; background: var(--code-bg); color: var(--muted); }
+.badge.hot { background: var(--danger-edge); color: var(--danger); }
+.panel { display: flex; flex-direction: column; gap: 24px; }
 .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 .chart { width: 100%; height: 140px; display: block; }
 .axis { display: flex; justify-content: space-between; color: var(--muted); font-size: 13px; }
@@ -128,45 +136,57 @@ const BODY = String.raw`
     </div>
   </header>
 
-  <section class="card" aria-labelledby="h-activity">
-    <h2 id="h-activity">Activity</h2>
-    <div id="activity" class="body"></div>
-    <svg id="chart" class="chart" role="img" aria-labelledby="chart-desc" hidden><desc id="chart-desc">Requests per day by outcome</desc></svg>
-    <div id="chart-axis" class="axis" hidden></div>
-  </section>
+  <nav class="tabs" role="tablist" aria-label="Views">
+    <a href="#overview" id="tab-overview" role="tab" aria-controls="panel-overview" aria-selected="true">Overview<span id="tab-count" class="badge" hidden></span></a>
+    <a href="#health" id="tab-health" role="tab" aria-controls="panel-health" aria-selected="false" tabindex="-1">Health</a>
+    <a href="#packages" id="tab-packages" role="tab" aria-controls="panel-packages" aria-selected="false" tabindex="-1">Packages</a>
+  </nav>
 
-  <section aria-labelledby="h-attention">
-    <h2 id="h-attention">Needs attention<span id="attention-count"></span></h2>
-    <div id="attention" class="body" aria-live="polite"></div>
-  </section>
+  <div class="panel" id="panel-overview" role="tabpanel" aria-labelledby="tab-overview">
+    <section class="card" aria-labelledby="h-activity">
+      <h2 id="h-activity">Activity</h2>
+      <div id="activity" class="body"></div>
+      <svg id="chart" class="chart" role="img" aria-labelledby="chart-desc" hidden><desc id="chart-desc">Requests per day by outcome</desc></svg>
+      <div id="chart-axis" class="axis" hidden></div>
+    </section>
 
-  <section class="card" aria-labelledby="h-resolved">
-    <h2 id="h-resolved">Recently resolved</h2>
-    <p class="muted">An item resolves when its cause is gone. That includes the package simply having no installs in the last 30 days, not only a fix.</p>
-    <div id="resolved" class="body"></div>
-  </section>
+    <section aria-labelledby="h-attention">
+      <h2 id="h-attention">Needs attention<span id="attention-count"></span></h2>
+      <div id="attention" class="body" aria-live="polite"></div>
+    </section>
 
-  <div class="grid">
-    <section class="card" aria-labelledby="h-security"><h2 id="h-security">Security</h2><div id="security" class="body"></div></section>
-    <section class="card" aria-labelledby="h-freshness"><h2 id="h-freshness">Freshness</h2><div id="freshness" class="body"></div></section>
+    <section class="card" aria-labelledby="h-resolved">
+      <h2 id="h-resolved">Recently resolved</h2>
+      <p class="muted">An item resolves when its cause is gone. That includes the package simply having no installs in the last 30 days, not only a fix.</p>
+      <div id="resolved" class="body"></div>
+    </section>
   </div>
 
-  <section class="card" aria-labelledby="h-packages">
-    <div class="head">
-      <h2 id="h-packages">Packages</h2>
-      <label for="q">Search <input id="q" type="search" placeholder="name" maxlength="200" autocomplete="off"></label>
+  <div class="panel" id="panel-health" role="tabpanel" aria-labelledby="tab-health" hidden>
+    <div class="grid">
+      <section class="card" aria-labelledby="h-security"><h2 id="h-security">Security</h2><div id="security" class="body"></div></section>
+      <section class="card" aria-labelledby="h-freshness"><h2 id="h-freshness">Freshness</h2><div id="freshness" class="body"></div></section>
     </div>
-    <div id="packages" class="body"></div>
-    <div class="pager">
-      <span id="page-label" class="muted"></span>
-      <button type="button" id="prev" disabled>Prev</button>
-      <button type="button" id="next" disabled>Next</button>
-    </div>
-  </section>
+  </div>
 
-  <div class="grid">
-    <section class="card" aria-labelledby="h-uptime"><h2 id="h-uptime">Uptime</h2><div id="uptime" class="body"></div></section>
-    <section class="card" aria-labelledby="h-policy"><h2 id="h-policy">Policy</h2><div id="policy" class="body"></div></section>
+  <div class="panel" id="panel-packages" role="tabpanel" aria-labelledby="tab-packages" hidden>
+    <section class="card" aria-labelledby="h-packages">
+      <div class="head">
+        <h2 id="h-packages">Packages</h2>
+        <label for="q">Search <input id="q" type="search" placeholder="name" maxlength="200" autocomplete="off"></label>
+      </div>
+      <div id="packages" class="body"></div>
+      <div class="pager">
+        <span id="page-label" class="muted"></span>
+        <button type="button" id="prev" disabled>Prev</button>
+        <button type="button" id="next" disabled>Next</button>
+      </div>
+    </section>
+
+    <div class="grid">
+      <section class="card" aria-labelledby="h-uptime"><h2 id="h-uptime">Uptime</h2><div id="uptime" class="body"></div></section>
+      <section class="card" aria-labelledby="h-policy"><h2 id="h-policy">Policy</h2><div id="policy" class="body"></div></section>
+    </div>
   </div>
 </div>
 `;
@@ -228,7 +248,7 @@ const SCRIPT = String.raw`
     var u = new URLSearchParams();
     u.set('project', state.project);
     u.set('range', state.range);
-    history.replaceState(null, '', location.pathname + '?' + u.toString());
+    history.replaceState(null, '', location.pathname + '?' + u.toString() + location.hash);
   }
   function scope() {
     return 'project=' + encodeURIComponent(state.project) + '&range=' + encodeURIComponent(state.range);
@@ -334,6 +354,10 @@ const SCRIPT = String.raw`
   function renderAttention(data) {
     var box = $('attention');
     $('attention-count').textContent = ' (' + data.open.length + ')';
+    var badge = $('tab-count');
+    badge.textContent = String(data.open.length);
+    badge.className = data.open.length ? 'badge hot' : 'badge';
+    badge.hidden = false;
     if (data.open.length === 0) { line(box, 'Nothing needs attention', 'status'); }
     else {
       var ul = el('ul', 'items');
@@ -587,7 +611,37 @@ const SCRIPT = String.raw`
   $('prev').addEventListener('click', function () { if (state.page > 1) { state.page--; loadPackages(state.page + 1); } });
   $('next').addEventListener('click', function () { state.page++; loadPackages(state.page - 1); });
 
+  var TABS = ['overview', 'health', 'packages'];
+  function showTab(t, focus) {
+    if (TABS.indexOf(t) < 0) t = 'overview';
+    TABS.forEach(function (x) {
+      var on = x === t, tab = $('tab-' + x);
+      $('panel-' + x).hidden = !on;
+      tab.setAttribute('aria-selected', on ? 'true' : 'false');
+      tab.tabIndex = on ? 0 : -1;
+      if (on && focus) tab.focus();
+    });
+    return t;
+  }
+  TABS.forEach(function (x, i) {
+    var tab = $('tab-' + x);
+    tab.addEventListener('click', function (e) {
+      e.preventDefault();
+      history.replaceState(null, '', location.pathname + location.search + '#' + showTab(x));
+    });
+    tab.addEventListener('keydown', function (e) {
+      var d = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
+      if (!d) return;
+      e.preventDefault();
+      var next = TABS[(i + d + TABS.length) % TABS.length];
+      history.replaceState(null, '', location.pathname + location.search + '#' + showTab(next, true));
+    });
+  });
+  window.addEventListener('hashchange', function () { showTab(location.hash.slice(1)); });
+
   function start() {
+    showTab(location.hash.slice(1));
+    window.scrollTo(0, 0);
     readUrl();
     syncControls();
     SECTIONS.forEach(function (id) { line($(id), 'Loading…', 'status'); });

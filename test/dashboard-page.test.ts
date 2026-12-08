@@ -137,7 +137,7 @@ describe('dashboard page: freshness', () => {
 
 // Runs the page's Needs-attention renderer against a minimal fake DOM.
 type ANode = { tag: string; className: string | null; textContent: string; children: ANode[]; href?: string; target?: string; rel?: string; appendChild(n: ANode): ANode; firstChild: ANode | null };
-function renderAttention(data: unknown): { box: ANode; resolved: ANode } {
+function renderAttention(data: unknown): { box: ANode; resolved: ANode; badge: ANode } {
   const m = /\n  \/\/ ---- Needs attention \/ Recently resolved ----\n[\s\S]*?\n  \/\/ ---- Activity ----\n/.exec(DASHBOARD_HTML);
   if (!m) throw new Error('attention block not found');
   const node = (tag: string, cls?: string | null, text?: unknown): ANode => {
@@ -162,7 +162,7 @@ function renderAttention(data: unknown): { box: ANode; resolved: ANode } {
       },
     });
   };
-  const nodes: Record<string, ANode> = { attention: node('div'), resolved: node('div'), 'attention-count': node('span') };
+  const nodes: Record<string, ANode> = { attention: node('div'), resolved: node('div'), 'attention-count': node('span'), 'tab-count': node('span') };
   const doc = { createTextNode: (t: string) => node('#text', null, t) };
   const line = (p: ANode, text: string, cls?: string | null) => p.appendChild(node('p', cls ?? null, text));
   const fn = new Function('$', 'el', 'line', 'shortDate', 'document', 'window', `${m[0]}; return renderAttention;`)(
@@ -174,12 +174,19 @@ function renderAttention(data: unknown): { box: ANode; resolved: ANode } {
     { URL },
   );
   fn(data);
-  return { box: nodes.attention!, resolved: nodes.resolved! };
+  return { box: nodes.attention!, resolved: nodes.resolved!, badge: nodes['tab-count']! };
 }
 const all = (n: ANode): ANode[] => [n, ...n.children.flatMap(all)];
 
 describe('dashboard page: needs attention', () => {
   const base = { key: 'k', project: 'web', title: 'undici@7.29.0 has GHSA-x', detail: 'high: leak', firstSeen: '2026-11-18T00:00:00Z' };
+
+  it('shows the open count on the Overview tab, highlighted only when non-zero', () => {
+    const one = renderAttention({ open: [{ ...base, kind: 'vuln', todo: '', links: [] }], resolved: [] }).badge as unknown as { textContent: string; className: string; hidden: boolean };
+    expect([one.textContent, one.className, one.hidden]).toEqual(['1', 'badge hot', false]);
+    const none = renderAttention({ open: [], resolved: [] }).badge as unknown as { textContent: string; className: string };
+    expect([none.textContent, none.className]).toEqual(['0', 'badge']);
+  });
 
   it('renders the to-do (backtick parts as code) and allowlisted links only', () => {
     const { box } = renderAttention({
