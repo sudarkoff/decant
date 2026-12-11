@@ -11,7 +11,7 @@ A version that fixes a known vulnerability is held for the cooldown (7 days by d
 A version skips the cooldown (a block or a publish-time conflict still wins) when either holds:
 
 1. **Lowest fix.** For package P, this project installed version U of P in the last 30 days (`serve_log`), an advisory (any non-`MAL-` id) affects U, and V is the lowest version above U that the advisory lists as fixed for P (`lowestFixed` semantics: `src/dashboard/attention.ts`). Only that version is exempt; newer ones still cool down.
-2. **Go: required by a lowest fix.** V is exactly the version of P that the go.mod of an exempt Go fix (rule 1, any package, same project) requires. One level only: since Go 1.17 a go.mod lists its full requirement set. Newer versions still cool down.
+2. **Go: required by a lowest fix.** V is exactly the version of P that the go.mod of an exempt Go fix (rule 1, any package, same project; the fix itself not globally blocked or publish-time conflicted) requires, and this project already installed some version of P in the last 30 days (`serve_log`): a fix never brings in a new module. One level only: since Go 1.17 a go.mod lists its full requirement set. Newer versions still cool down.
 
 Advisory data must come from OSV, the same source the cron and `verifyAdvisoryFix` use, and never from the package or its publisher. The first-serve OSV `MAL-` check, global blocks and the Action's GuardDog scan all still apply. If OSV is unavailable, the version stays in cooldown (fail closed).
 

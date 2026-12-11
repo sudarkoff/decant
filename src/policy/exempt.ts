@@ -7,7 +7,8 @@ import type { Ecosystem } from '../types';
  *
  * 1. lowest-fix: this project installed version U of the package in the last SERVED_WINDOW_DAYS (serve_log),
  *    an OSV advisory (not MAL-) affects U, and V is the lowest version above U that the advisory lists as fixed.
- * 2. go-required: V is exactly the version of a module that the go.mod of an exempt Go fix (rule 1) requires.
+ * 2. go-required: V is exactly the version of a module that the go.mod of an exempt Go fix (rule 1, not itself
+ *    blocked or conflicted) requires, and the project already installed some version of that module.
  *
  * Advisory data only ever comes from OSV (the vulns table, or a live OSV refresh). An exemption skips the
  * cooldown only (decide.ts): blocks, conflicts and the first-serve MAL check still apply.

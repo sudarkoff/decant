@@ -17,7 +17,8 @@ import type { PinnedTime } from './store';
  *
  * - Package: this package's versions the project installed in the window → OSV → vulns rows → re-decide.
  * - Go carried (Go only, when still hidden): every Go version the project installed in the window → OSV →
- *   vulns rows → the exempt fixes → each fix's go.mod → its exact requirements are exempt.
+ *   vulns rows → the exempt fixes that are not blocked or conflicted → each fix's go.mod → its exact
+ *   requirements of modules the project already installed are exempt.
  *
  * Package listings never come here: they use the stored path only.
  */
@@ -30,6 +31,24 @@ const MAX_GOMOD_FETCHES = 10;
 /** OSV querybatch takes at most 1000 queries: the most recently installed Go versions, one batch. */
 const MAX_GO_REFS = 1000;
 const REQUIRES_TTL_MS = 24 * 60 * 60_000;
+/** OSV detail fetches and go.mod reads in flight at once, per refresh. */
+const CONCURRENCY = 4;
+
+/**
+ * Runs `fn` over `items` with at most CONCURRENCY in flight, in order. `fn` returning false stops new starts
+ * (the ones in flight finish).
+ */
+async function eachLimited<T>(items: T[], fn: (item: T) => Promise<boolean>): Promise<void> {
+  let next = 0;
+  let stop = false;
+  const worker = async () => {
+    while (!stop && next < items.length) {
+      const item = items[next++]!;
+      if (!(await fn(item))) stop = true;
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, items.length) }, worker));
+}
 
 /** Per project+eco+package: the refresh in flight or done (true when it wrote rows). */
 const refreshed = new TtlCache<Promise<boolean>>(10_000);
@@ -76,11 +95,12 @@ async function refreshRows(
     .slice(0, MAX_DETAIL_FETCHES);
   const at = now.toISOString();
   const cache = new Map<string, VulnDetails>();
-  for (const id of todo) {
+  await eachLimited(todo, async (id) => {
     const d = await vulnDetails(deps, id, cache);
-    if (d === null) break; // OSV unavailable: keep what is stored
+    if (d === null) return false; // OSV unavailable: keep what is stored, start no more
     details.set(id, fromOsv(d, at));
-  }
+    return true;
+  });
   await recordVulns(env, refs, hits, details, now);
   return { hits, details };
 }
@@ -150,18 +170,39 @@ function carried(env: Env, deps: Deps, projectId: string, goMod: GoModReader): P
           if (v !== null && !fixes.has(`${ref.name}@${v}`)) fixes.set(`${ref.name}@${v}`, { name: ref.name, version: v, advisory: id });
         }
       }
-      let reads = 0;
+      // A fix that is itself denied (global block or publish-time conflict) carries nothing: the same deny
+      // set loadDecision uses. If it cannot be read, the whole refresh fails closed (the catch below).
+      if (fixes.size > 0) {
+        const { results } = await env.DB.prepare(
+          `SELECT json_extract(j.value, '$[0]') AS name, json_extract(j.value, '$[1]') AS version FROM json_each(?1) j
+           WHERE EXISTS (SELECT 1 FROM global_blocks b WHERE b.eco = 'go' AND b.name = json_extract(j.value, '$[0]')
+                           AND b.version = json_extract(j.value, '$[1]'))
+              OR EXISTS (SELECT 1 FROM versions x WHERE x.eco = 'go' AND x.name = json_extract(j.value, '$[0]')
+                           AND x.version = json_extract(j.value, '$[1]') AND x.conflict = 1)`,
+        ).bind(JSON.stringify([...fixes.values()].map((f) => [f.name, f.version]))).all<{ name: string; version: string }>();
+        for (const r of results) fixes.delete(`${r.name}@${r.version}`);
+      }
+      // Only modules this project already installed can be carried: a fix cannot bring in a new dependency.
+      const installed = new Set(refs.map((r) => r.name));
+      const read = new Map<string, Map<string, string>>();
+      const toRead: string[] = [];
+      for (const via of fixes.keys()) {
+        const req = requiresOf.get(via, now.getTime());
+        if (req) read.set(via, req);
+        else if (toRead.length < MAX_GOMOD_FETCHES) toRead.push(via);
+      }
+      await eachLimited(toRead, async (via) => {
+        const fix = fixes.get(via)!;
+        const text = await goMod(fix.name, fix.version);
+        if (text === null) return true; // fail closed: its requirements stay in cooldown
+        const req = goModRequires(text);
+        requiresOf.set(via, req, now.getTime(), REQUIRES_TTL_MS);
+        read.set(via, req);
+        return true;
+      });
       for (const [via, fix] of fixes) {
-        let req = requiresOf.get(via, now.getTime());
-        if (!req) {
-          if (reads++ >= MAX_GOMOD_FETCHES) break;
-          const text = await goMod(fix.name, fix.version);
-          if (text === null) continue; // fail closed: its requirements stay in cooldown
-          req = goModRequires(text);
-          requiresOf.set(via, req, now.getTime(), REQUIRES_TTL_MS);
-        }
-        for (const [mod, ver] of req) {
-          if (!parseVersion(ver, 'go')) continue;
+        for (const [mod, ver] of read.get(via) ?? []) {
+          if (!installed.has(mod) || !parseVersion(ver, 'go')) continue;
           const m = out.get(mod) ?? new Map<string, Exemption>();
           if (!m.has(ver)) m.set(ver, { rule: 'go-required', advisory: fix.advisory, via });
           out.set(mod, m);

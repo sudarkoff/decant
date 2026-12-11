@@ -106,6 +106,31 @@ describe('live path: npm tarball', () => {
     expect(c.osvCalls()).toBe(before); // rate-limited: no new OSV call
   });
 
+  it('fetches advisory records with bounded concurrency (at most 4 at once)', async () => {
+    const project = 'lv-par';
+    const tok = (await seedProject(e, project)).read;
+    const name = 'lv-par-pkg';
+    await served(project, 'npm', name, '1.0.0');
+    const ids = Array.from({ length: 9 }, (_, i) => `GHSA-par-${i}`);
+    const osv: Osv = { up: true, vulns: (_, n, v) => (n === name && v === '1.0.0' ? ids : []) };
+    let inFlight = 0;
+    let max = 0;
+    const records: Routes = {};
+    for (const id of ids) {
+      records[`${OSV}/v1/vulns/${id}`] = async () => {
+        max = Math.max(max, ++inFlight);
+        await new Promise((r) => setTimeout(r, 5));
+        inFlight--;
+        return new Response(JSON.stringify(record(id, 'npm', name, '1.0.1')));
+      };
+    }
+    const c = client(tok, { ...npmRoutes(name), ...osvRoutes(osv, {}), ...records });
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    expect((await c.get(`/npm/${name}/-/${name}-1.0.1.tgz`)).status).toBe(200);
+    expect(max).toBeGreaterThan(1);
+    expect(max).toBeLessThanOrEqual(4);
+  });
+
   it('rate-limits a negative result for 10 minutes, then refreshes again', async () => {
     const project = 'lv-rate';
     const tok = (await seedProject(e, project)).read;
@@ -166,13 +191,15 @@ describe('live path: Go, and requirements carried by a Go fix', () => {
     const NET = `golang.org/x/${tag}net`;
     const CRYPTO = `golang.org/x/${tag}crypto`;
     const OTHER = `golang.org/x/${tag}other`;
+    const NEW = `golang.org/x/${tag}new`; // required by the fix, never installed by the project
     const versions: Record<string, Record<string, string>> = {
       [NET]: { 'v0.62.0': OLD, 'v0.64.0': YOUNG },
       [CRYPTO]: { 'v0.40.0': YOUNG, 'v0.41.0': YOUNG },
       [OTHER]: { 'v1.0.0': YOUNG },
+      [NEW]: { 'v1.0.0': YOUNG },
     };
     const goMods: Record<string, string> = {
-      [`${NET}@v0.64.0`]: `module ${NET}\n\ngo 1.24\n\nrequire (\n\t${CRYPTO} v0.40.0 // indirect\n)\n`,
+      [`${NET}@v0.64.0`]: `module ${NET}\n\ngo 1.24\n\nrequire (\n\t${CRYPTO} v0.40.0 // indirect\n\t${NEW} v1.0.0\n)\n`,
     };
     const r: Routes = {};
     for (const [mod, vs] of Object.entries(versions)) {
@@ -184,13 +211,14 @@ describe('live path: Go, and requirements carried by a Go fix', () => {
         r[`${base}.zip`] = () => new Response('zip', { headers: { 'content-length': '3' } });
       }
     }
-    return { NET, CRYPTO, OTHER, routes: r };
+    return { NET, CRYPTO, OTHER, NEW, routes: r };
   }
 
   async function setup(project: string, up = true) {
     const m = mods(project.replace(/-/g, ''));
     const tok = (await seedProject(e, project)).read;
     await served(project, 'go', m.NET, 'v0.62.0');
+    await served(project, 'go', m.CRYPTO, 'v0.39.0'); // the project already uses CRYPTO (an older version)
     const osv: Osv = { up, vulns: (eco, n, v) => (eco === 'Go' && n === m.NET && v === '0.62.0' ? ['GO-2026-7051'] : []) };
     return { ...m, c: client(tok, { ...m.routes, ...osvRoutes(osv, { 'GO-2026-7051': record('GO-2026-7051', 'Go', m.NET, '0.64.0') }) }) };
   }
@@ -217,20 +245,44 @@ describe('live path: Go, and requirements carried by a Go fix', () => {
   it('a requirement is carried even before the fix itself was requested, with one OSV batch for the project', async () => {
     const { c, CRYPTO } = await setup('lv-go-first');
     expect((await c.get(`/go/${CRYPTO}/@v/v0.40.0.info`)).status).toBe(200);
-    // The package refresh makes none (the project never installed it); the project's Go refresh makes one.
+    // CRYPTO's own refresh makes one; the project's Go refresh makes one.
     const batches = () => c.f.calls.filter((u) => u.endsWith('/v1/querybatch')).length;
-    expect(batches()).toBe(1);
+    expect(batches()).toBe(2);
     expect((await c.get(`/go/${CRYPTO}/@v/v0.41.0.info`)).status).toBe(404);
-    expect(batches()).toBe(1); // rate-limited per project
+    expect(batches()).toBe(2); // rate-limited per package and per project
   });
 
   it('concurrent requests (go mod download) share one refresh instead of seeing it rate-limited', async () => {
     const { c, NET, CRYPTO } = await setup('lv-go-par');
     const rs = await Promise.all([c.get(`/go/${NET}/@v/v0.64.0.mod`), c.get(`/go/${CRYPTO}/@v/v0.40.0.mod`), c.get(`/go/${CRYPTO}/@v/v0.40.0.info`)]);
     expect(rs.map((r) => r.status)).toEqual([200, 200, 200]);
-    // NET's package refresh, and one project refresh shared by both CRYPTO requests.
-    expect(c.f.calls.filter((u) => u.endsWith('/v1/querybatch')).length).toBe(2);
+    // NET's and CRYPTO's package refreshes, and one project refresh shared by both CRYPTO requests.
+    expect(c.f.calls.filter((u) => u.endsWith('/v1/querybatch')).length).toBe(3);
   });
+
+  it('a module the project never installed stays in cooldown even when the fix requires it', async () => {
+    const { c, NET, CRYPTO, NEW } = await setup('lv-go-new');
+    expect((await c.get(`/go/${CRYPTO}/@v/v0.40.0.mod`)).status).toBe(200);
+    expect(await c.get(`/go/${NEW}/@v/v1.0.0.mod`)).toMatchObject({ status: 404, body: expect.stringContaining('in cooldown') });
+    expect(c.f.calls).toContain(`${PROXY}/${NET}/@v/v0.64.0.mod`);
+  });
+
+  for (const how of ['blocked', 'conflicted'] as const) {
+    it(`a ${how} fix carries nothing, and its go.mod is never read`, async () => {
+      const { c, NET, CRYPTO } = await setup(`lv-go-${how}`);
+      if (how === 'blocked') {
+        await e.DB.prepare("INSERT INTO global_blocks (eco, name, version, source, reason, at) VALUES ('go', ?, 'v0.64.0', 'manual', 'bad', 'x')")
+          .bind(NET)
+          .run();
+      } else {
+        await e.DB.prepare("INSERT INTO versions (eco, name, version, publish_time, first_seen, conflict) VALUES ('go', ?, 'v0.64.0', ?, ?, 1)")
+          .bind(NET, YOUNG, YOUNG)
+          .run();
+      }
+      expect(await c.get(`/go/${CRYPTO}/@v/v0.40.0.mod`)).toMatchObject({ status: 404, body: expect.stringContaining('in cooldown') });
+      expect(c.f.calls).not.toContain(`${PROXY}/${NET}/@v/v0.64.0.mod`);
+    });
+  }
 
   it('OSV down: neither the fix nor its requirement is served', async () => {
     const { c, NET, CRYPTO } = await setup('lv-go-down', false);
