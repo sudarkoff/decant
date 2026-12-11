@@ -98,4 +98,15 @@ describe('decide', () => {
   it('cooldown 0 allows a version published now', () => {
     expect(decide({ ...base, cooldownDays: 0, publishTime: now })).toBe('allow');
   });
+  it('an exempt version skips the cooldown', () => {
+    expect(decide({ ...base, publishTime: now, exempt: true })).toBe('allow');
+    expect(decide({ ...base, publishTime: now, exempt: false })).toBe('hidden');
+  });
+  it('exempt never beats a block or a conflict', () => {
+    expect(decide({ ...base, publishTime: now, exempt: true, blocked: true })).toBe('blocked');
+    expect(decide({ ...base, publishTime: now, exempt: true, conflict: true })).toBe('blocked');
+  });
+  it('exempt needs a pinned publish time (a conflict cannot be ruled out without one)', () => {
+    expect(decide({ ...base, exempt: true })).toBe('hidden');
+  });
 });

@@ -2,6 +2,7 @@ import type { RequestCtx } from '../auth';
 import { text } from '../http';
 import type { Decision } from '../policy/decide';
 import { loadDecision, type VersionState } from '../policy/decider';
+import { retryHidden, type GoModReader } from '../policy/exempt-live';
 import { osvMalicious, storedObject } from '../policy/first-serve';
 import { logServe, markStored, pinnedFrom, pinPublishTimes, type PinnedTime } from '../policy/store';
 import { compareVersions, isPrerelease, parseVersion } from '../semver';
@@ -94,6 +95,17 @@ async function pinFromInfo(env: Env, deps: Deps, mod: Mod, version: string): Pro
   if (!i || i.version !== version) return null;
   const pinned = await pinPublishTimes(env, 'go', mod.name, new Map([[version, i.time]]), deps.now());
   return pinned.get(version) ?? null;
+}
+
+/** A module version's go.mod through the same R2 cache and upstream as a .mod request; null if unavailable. */
+function goModReader(env: Env, deps: Deps): GoModReader {
+  return async (name, version) => {
+    const mod = { esc: escapeModulePath(name), name };
+    const escVer = escapeModulePath(version);
+    if (!ESCAPED_RE.test(mod.esc) || !parseVersion(version, 'go')) return null;
+    const r = await cachedFetch(env, deps, { key: fileKey(mod, escVer, 'mod'), url: fileUrl(mod, escVer, 'mod'), immutable: true });
+    return r.status === 'ok' ? new TextDecoder().decode(r.body) : null;
+  };
 }
 
 type ListResult = { ok: true; allowed: string[]; stale: boolean } | { ok: false; res: Response };
@@ -258,7 +270,9 @@ async function handleFile(
     state = pin ? { ...pin, storedAt: null, osvCheckedAt: null } : null;
   }
 
-  const d = loaded.decide(version, state);
+  let d = loaded.decide(version, state);
+  // In cooldown: a security fix, or a requirement of one, may skip it once OSV is asked (rate-limited; never for listings).
+  if (d === 'hidden' && state) d = await retryHidden(env, deps, rc, 'go', mod.name, version, state, loaded, goModReader(env, deps));
   if (d !== 'allow') return notAvailable(id, d);
 
   if (ext !== 'zip') {

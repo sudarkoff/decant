@@ -17,7 +17,7 @@ New releases rest before they're poured: decant serves a version only after it h
 - **Keep.** Versions in use are kept in R2, so rollbacks work even after an upstream deletion.
 - **Survive outages.** Cached packages are served when npm, GitHub or the Go proxy are down.
 - **Base images too.** Every Dockerfile `FROM` must be pinned by digest; a new digest waits out the same cooldown (counted from when decant first verified it) and is scanned with Grype in the PR. The daily audit bumps digests that fix High or Critical findings.
-- **Security fast lane.** A fix for a known advisory can skip the cooldown (never the scan) via a policy entry that cites the advisory ID.
+- **Security fast lane.** A version that fixes a known OSV advisory on a version your project installed in the last 30 days skips the cooldown on its own: only the lowest fixed version, plus (for Go) the exact versions its `go.mod` requires. Regular updates still cool down; blocks and scans still apply. Any other fix can skip it via a policy entry that cites the advisory ID.
 - **Policy as code.** One policy file in your repo; approval is a merged PR, and git history is the audit trail.
 - **Cheap to self-host.** `wrangler deploy` into your own Cloudflare account.
 

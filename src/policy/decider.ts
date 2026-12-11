@@ -14,6 +14,7 @@ import {
   type VersionState,
 } from './caches';
 import { decide, type Decision } from './decide';
+import { logExemption, lowestFixes, servedSince, type Exemption, type InstalledVuln } from './exempt';
 import type { Policy } from './schema';
 import { selectPinnedStmt, type PinnedTime } from './store';
 
@@ -22,7 +23,9 @@ export { clearDecisionCaches, FACTS_TTL_MS, forgetDenied, POLICY_TTL_MS, type Ve
 /*
  * Decision inputs, read in one D1 round trip and cached per isolate (caches.ts).
  *
- * - Cooldown per project+ref, and that ref's allows for the one package: POLICY_TTL_MS.
+ * - Cooldown per project+ref, and that ref's allows for the one package: POLICY_TTL_MS. With the allows, the
+ *   package's security-fix exemptions (exempt.ts): its OSV advisories on versions this project installed in the
+ *   last 30 days, from the vulns table (written by the cron and by the live refresh, exempt-live.ts).
  * - Deny set (global blocks + publish-time conflicts), per package: POLICY_TTL_MS. A new block or conflict
  *   therefore reaches every request within 30 s. A first serve (a version not yet stored, about to be
  *   fetched upstream) always reads the deny set fresh.
@@ -33,9 +36,12 @@ export { clearDecisionCaches, FACTS_TTL_MS, forgetDenied, POLICY_TTL_MS, type Ve
  * (after d1-retry's retries) the error propagates and the request fails closed.
  */
 const DEFAULT_COOLDOWN_DAYS = 7;
+/** At most this many (installed version, advisory) rows feed one package's exemptions; the rest are ignored. */
+export const EXEMPT_ROWS = 200;
 
 export interface Loaded {
-  decide: (version: string, pin: PinnedTime | null | undefined) => Decision;
+  /** `extra`: an exemption found outside the stored path (the Go carried path, exempt-live.ts). */
+  decide: (version: string, pin: PinnedTime | null | undefined, extra?: Exemption) => Decision;
   /** The requested version's state, or null if it has never been pinned (only with opts.version). */
   state: VersionState | null;
   /** Pinned rows among opts.pins (only with opts.pins). */
@@ -66,11 +72,11 @@ export async function loadDecision(
   const t = now.getTime();
   const pkg = pkgKey(eco, name);
   const refKey = `${rc.projectId}\u0000${rc.ref ?? ''}`;
-  const allowKey = `${refKey}\u0000${pkg}`;
+  const allowKey = allowKeyOf(rc, eco, name);
   const factKey = opts.version === undefined ? null : `${pkg}\u0000${opts.version}`;
 
   let cooldown = cooldowns.get(refKey, t);
-  let allowed = allows.get(allowKey, t);
+  let view = allows.get(allowKey, t);
   let state: VersionState | null | undefined;
   if (factKey) {
     const f = facts.get(factKey, t);
@@ -84,7 +90,7 @@ export async function loadDecision(
 
   const db = env.DB;
   const stmts: D1PreparedStatement[] = [];
-  const at = { cooldown: -1, allowed: -1, deny: -1, state: -1, pins: -1 };
+  const at = { cooldown: -1, allowed: -1, exempt: -1, deny: -1, state: -1, pins: -1 };
   if (cooldown === undefined) {
     at.cooldown = stmts.length;
     stmts.push(
@@ -93,7 +99,7 @@ export async function loadDecision(
       ).bind(rc.projectId),
     );
   }
-  if (!allowed) {
+  if (!view) {
     at.allowed = stmts.length;
     // Main-ref allows plus the ref's, for this package only (a primary-key range). Advisory rows count once verified.
     stmts.push(
@@ -102,6 +108,22 @@ export async function loadDecision(
          WHERE a.project_id = ?1 AND a.ref IN (pr.main_ref, ?2) AND a.eco = ?3 AND a.name = ?4
            AND (a.advisory IS NULL OR a.verified_at IS NOT NULL)`,
       ).bind(rc.projectId, rc.ref, eco, name),
+    );
+    at.exempt = stmts.length;
+    // This package's advisories (with known fixes) on the versions this project installed in the window.
+    // Driven from this project's serve_log range (CROSS JOIN fixes the order), then vulns primary-key probes;
+    // the leading EXISTS is one index probe that skips serve_log for packages with no vulns rows at all.
+    // Bounded: rows past EXEMPT_ROWS are dropped, which can only drop exemptions (fail closed).
+    stmts.push(
+      db.prepare(
+        `SELECT DISTINCT v.version AS version, v.id AS id, v.fixed_versions AS fixed
+         FROM serve_log s CROSS JOIN vulns v
+         WHERE EXISTS (SELECT 1 FROM vulns WHERE eco = ?1 AND name = ?2)
+           AND s.project_id = ?3 AND s.eco = ?1 AND s.name = ?2 AND s.day >= ?4
+           AND v.eco = ?1 AND v.name = ?2 AND v.version = s.version
+           AND v.fixed_versions IS NOT NULL AND v.id NOT LIKE 'MAL-%'
+         LIMIT ?5`,
+      ).bind(eco, name, rc.projectId, servedSince(now), EXEMPT_ROWS),
     );
   }
   if (!deny) {
@@ -137,8 +159,11 @@ export async function loadDecision(
       cooldowns.set(refKey, cooldown, t, POLICY_TTL_MS);
     }
     if (at.allowed >= 0) {
-      allowed = new Set((res[at.allowed]!.results as { version: string }[]).map((r) => r.version));
-      allows.set(allowKey, allowed, t, POLICY_TTL_MS);
+      view = {
+        allowed: new Set((res[at.allowed]!.results as { version: string }[]).map((r) => r.version)),
+        exempt: lowestFixes(res[at.exempt]!.results as unknown as InstalledVuln[], eco),
+      };
+      allows.set(allowKey, view, t, POLICY_TTL_MS);
     }
     if (at.deny >= 0) {
       deny = new Set((res[at.deny]!.results as { version: string }[]).map((r) => r.version));
@@ -162,21 +187,37 @@ export async function loadDecision(
   }
 
   const cd = cooldown!;
-  const a = allowed!;
+  const v = view!;
   const d = deny!;
   return {
-    decide: (version, pin) =>
-      decide({
+    decide: (version, pin, extra) => {
+      const i = {
         publishTime: pin?.publishTime ?? null,
         conflict: pin?.conflict ?? false,
         blocked: d.has(version),
-        allowed: a.has(version),
+        allowed: v.allowed.has(version),
         cooldownDays: cd,
         now,
-      }),
+      };
+      const out = decide(i);
+      const ex = out === 'hidden' ? (v.exempt.get(version) ?? extra) : undefined;
+      if (!ex || decide({ ...i, exempt: true }) !== 'allow') return out;
+      logExemption(rc.projectId, eco, name, version, ex, t);
+      return 'allow';
+    },
     state: state ?? null,
     pinRows: pinRows ?? [],
   };
+}
+
+/** The key of a project+ref+package's cached policy view (allows and exemptions). */
+function allowKeyOf(rc: RequestCtx, eco: Ecosystem, name: string): string {
+  return `${rc.projectId}\u0000${rc.ref ?? ''}\u0000${pkgKey(eco, name)}`;
+}
+
+/** After a live refresh wrote new vulns rows: the next loadDecision re-reads this package's exemptions. */
+export function forgetPolicyView(rc: RequestCtx, eco: Ecosystem, name: string): void {
+  allows.delete(allowKeyOf(rc, eco, name));
 }
 
 /** Loads the decision inputs for a package; returns a per-version decision function. */

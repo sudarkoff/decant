@@ -4,6 +4,7 @@ import { beforeEach } from 'vitest';
 import { clearAuthCache, hashToken, newToken } from '../src/auth';
 import { configureRetryBudget } from '../src/d1-retry';
 import { clearDecisionCaches } from '../src/policy/decider';
+import { clearLiveExemptions } from '../src/policy/exempt-live';
 import { clearServeLogCache } from '../src/policy/store';
 import { configureStatsBuffer } from '../src/stats/record';
 import type { Env } from '../src/types';
@@ -15,6 +16,7 @@ configureStatsBuffer({ intervalMs: 0 });
 beforeEach(() => {
   clearAuthCache();
   clearDecisionCaches();
+  clearLiveExemptions();
   clearServeLogCache();
   configureRetryBudget();
 });

@@ -1529,12 +1529,83 @@ describe('audit: base images', () => {
     expect(h.autoMerges).toEqual([]);
   });
 
-  it('the newer digest is still in cooldown → no PR, summary says when', async () => {
-    const { w } = world({ decision: { decision: 'cooldown', eligibleAt: '2026-11-25T00:00:00.000Z' }, grype: { [OLD]: [match('CVE-2026-1', 'Critical', ['3.1'])] } });
+  it('the newer digest is still in cooldown and is no security fix → no PR, summary says when', async () => {
+    const cooling = { decision: 'cooldown', eligibleAt: '2026-11-25T00:00:00.000Z' };
+    for (const grype of [
+      { [OLD]: [match('CVE-2026-1', 'Critical', ['3.1'])], [NEW]: [match('CVE-2026-1', 'Critical', ['3.1'])] }, // fixes nothing
+      { [OLD]: [match('CVE-2026-1', 'Critical', [])] }, // removes a finding that had no fix
+      { [OLD]: [match('CVE-2026-1', 'Critical', ['3.1'])], [NEW]: [match('CVE-2026-5', 'High', ['9'])] }, // introduces one
+    ]) {
+      const { w } = world({ decision: cooling, grype });
+      const h = harness(w);
+      expect(await h.run()).toBe(0);
+      expect(h.prs).toEqual([]);
+      expect(h.summary()).toContain('newer digest waiting (cooldown until 2026-11-25)');
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('a cooldown candidate that fixes a fixable Critical and introduces nothing is bumped (security fix)', async () => {
+    const { w } = world({
+      decision: { decision: 'cooldown', eligibleAt: '2026-11-25T00:00:00.000Z' },
+      grype: { [OLD]: [match('CVE-2026-1', 'Critical', ['3.1'])] },
+    });
+    const h = harness(w);
+    expect(await h.run()).toBe(0);
+    expect(h.prs).toHaveLength(1);
+    expect(h.written()).toEqual({ Dockerfile: `# a comment\nFROM node:22@${NEW} AS build\nRUN true\nFROM build\n` });
+    expect(h.summary()).toContain('bump fixes CVE-2026-1 (cooldown skipped as a security fix; needs a person to merge)');
+    // Never auto-merged, whatever autoShip says: a person merges it.
+    expect(h.autoMerges).toEqual([]);
+    const body = h.prs[0]!.body as string;
+    expect(body).toContain('cooldown skipped as a security fix; needs a person to merge');
+    expect(body).toContain('Auto-merge is off; review and merge.');
+    expect(body).not.toContain('auto-merge is on');
+  });
+
+  it('a past-cooldown bump in the same state still auto-merges (control)', async () => {
+    const { w } = world({ grype: { [OLD]: [match('CVE-2026-1', 'Critical', ['3.1'])] } });
+    const h = harness(w);
+    expect(await h.run()).toBe(0);
+    expect(h.autoMerges).toHaveLength(1);
+    expect(h.prs[0]!.body as string).not.toContain('needs a person to merge');
+  });
+
+  it('a non-library image in cooldown that would qualify is held (only Docker Official Images skip the cooldown)', async () => {
+    const GH = 'ghcr.io/acme/x';
+    const { w } = world(
+      { decision: { decision: 'cooldown', eligibleAt: '2026-11-25T00:00:00.000Z' } },
+      {
+        files: { '/w/Dockerfile': `FROM ${GH}:1@${OLD}\n`, '/w/package-lock.json': lock([]) },
+      },
+    );
+    const inner = w.extraFetch!;
+    w.extraFetch = (c) => {
+      const u = new URL(c.url);
+      if (u.host === 'ghcr.io') return u.pathname.startsWith('/token') ? jsonRes({ token: 't' }) : new Response(null, { headers: { 'docker-content-digest': NEW } });
+      return inner(c);
+    };
+    w.exec = (c) => {
+      if (c.cmd === '/rt/decant-grype/grype') {
+        const crit = { matches: [match('CVE-2026-1', 'Critical', ['3.1'])] };
+        return { stdout: JSON.stringify(c.args[0] === `registry:${GH}@${OLD}` ? crit : { matches: [] }) };
+      }
+    };
     const h = harness(w);
     expect(await h.run()).toBe(0);
     expect(h.prs).toEqual([]);
     expect(h.summary()).toContain('newer digest waiting (cooldown until 2026-11-25)');
+  });
+
+  it('an unverified or blocked newer digest is never bumped, whatever it fixes', async () => {
+    for (const decision of [{ decision: 'cooldown', clock: 'unverified', eligibleAt: null }, { decision: 'blocked' }]) {
+      const { w } = world({ decision, grype: { [OLD]: [match('CVE-2026-1', 'Critical', ['3.1'])] } });
+      const h = harness(w);
+      expect(await h.run()).toBe(0);
+      expect(h.prs).toEqual([]);
+      expect(h.summary()).toContain('newer digest waiting');
+      vi.restoreAllMocks();
+    }
   });
 
   it('a newer digest that fixes nothing High/Critical is not proposed; an up-to-date tag is just re-scanned', async () => {
