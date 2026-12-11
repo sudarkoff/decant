@@ -18,6 +18,19 @@ import { logExemption, lowestFixes, servedSince, type Exemption, type InstalledV
 import type { Policy } from './schema';
 import { selectPinnedStmt, type PinnedTime } from './store';
 
+/**
+ * Stored-path security-fix rows. `+s.day` keeps SQLite off idx_serve_log_day (project_id, day), which would
+ * scan every package the project installed in the window (~19k rows a decision in production); the primary
+ * key (project_id, eco, name, ...) reads only this package's rows.
+ */
+export const EXEMPT_SQL = `SELECT DISTINCT v.version AS version, v.id AS id, v.fixed_versions AS fixed
+         FROM serve_log s CROSS JOIN vulns v
+         WHERE EXISTS (SELECT 1 FROM vulns WHERE eco = ?1 AND name = ?2)
+           AND s.project_id = ?3 AND s.eco = ?1 AND s.name = ?2 AND +s.day >= ?4
+           AND v.eco = ?1 AND v.name = ?2 AND v.version = s.version
+           AND v.fixed_versions IS NOT NULL AND v.id NOT LIKE 'MAL-%'
+         LIMIT ?5`;
+
 export { clearDecisionCaches, FACTS_TTL_MS, forgetDenied, POLICY_TTL_MS, type VersionState } from './caches';
 
 /*
@@ -116,13 +129,7 @@ export async function loadDecision(
     // Bounded: rows past EXEMPT_ROWS are dropped, which can only drop exemptions (fail closed).
     stmts.push(
       db.prepare(
-        `SELECT DISTINCT v.version AS version, v.id AS id, v.fixed_versions AS fixed
-         FROM serve_log s CROSS JOIN vulns v
-         WHERE EXISTS (SELECT 1 FROM vulns WHERE eco = ?1 AND name = ?2)
-           AND s.project_id = ?3 AND s.eco = ?1 AND s.name = ?2 AND s.day >= ?4
-           AND v.eco = ?1 AND v.name = ?2 AND v.version = s.version
-           AND v.fixed_versions IS NOT NULL AND v.id NOT LIKE 'MAL-%'
-         LIMIT ?5`,
+        EXEMPT_SQL,
       ).bind(eco, name, rc.projectId, servedSince(now), EXEMPT_ROWS),
     );
   }
