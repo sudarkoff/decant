@@ -105,6 +105,10 @@ async function refreshRows(
   return { hits, details };
 }
 
+/** One package's served versions in the window; `+day` keeps it on the primary key (see EXEMPT_SQL). */
+export const SERVED_ONE_SQL =
+  'SELECT DISTINCT ?3 AS name, version FROM serve_log WHERE project_id = ?1 AND eco = ?2 AND name = ?3 AND +day >= ?4';
+
 /** The served versions of one package, or of every Go module (most recent first), in the window. */
 async function servedRefs(env: Env, projectId: string, eco: Ecosystem, name: string | null, now: Date): Promise<PackageRef[]> {
   const since = servedSince(now);
@@ -115,7 +119,7 @@ async function servedRefs(env: Env, projectId: string, eco: Ecosystem, name: str
            GROUP BY name, version ORDER BY MAX(day) DESC LIMIT ?4`,
         ).bind(projectId, eco, since, MAX_GO_REFS).all<{ name: string; version: string }>()
       : await env.DB.prepare(
-          'SELECT DISTINCT ?3 AS name, version FROM serve_log WHERE project_id = ?1 AND eco = ?2 AND name = ?3 AND day >= ?4',
+          SERVED_ONE_SQL,
         ).bind(projectId, eco, name, since).all<{ name: string; version: string }>();
   return results.map((r) => ({ eco, name: r.name, version: r.version }));
 }
