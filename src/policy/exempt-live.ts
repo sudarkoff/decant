@@ -1,7 +1,7 @@
 import type { RequestCtx } from '../auth';
 import { TtlCache } from '../cache';
 import { vulnDetails, vulnIds, type VulnDetails } from '../osv';
-import { lowestFixed, parseVersion } from '../semver';
+import { compareVersions, lowestFixed, parseVersion } from '../semver';
 import { formatPackageId, type Deps, type Ecosystem, type Env, type PackageRef } from '../types';
 import { detailsFor, fixedJson, fromOsv, recordVulns, type Details } from '../vulns';
 import type { Decision } from './decide';
@@ -160,14 +160,23 @@ function carried(env: Env, deps: Deps, projectId: string, goMod: GoModReader): P
         console.warn(`security-fix refresh: osv unavailable (go, project ${projectId})`);
         return out;
       }
-      // Rule 1 over every installed Go version, from the rows just written.
+      // Rule 1 over every installed Go version, from the rows just written. Only fixes at or above the newest
+      // version of the module the project installs can carry: older ones are already superseded and would
+      // only use up the go.mod read cap (MAX_GOMOD_FETCHES) ahead of the fix that matters.
+      const newest = new Map<string, string>();
+      for (const ref of refs) {
+        const cur = newest.get(ref.name);
+        if (parseVersion(ref.version, 'go') && (cur === undefined || compareVersions(ref.version, cur, 'go') > 0)) newest.set(ref.name, ref.version);
+      }
       const fixes = new Map<string, { name: string; version: string; advisory: string }>();
       for (const ref of refs) {
         for (const id of fresh.hits.get(formatPackageId(ref)) ?? []) {
           if (id.startsWith('MAL-')) continue;
           const d = fresh.details.get(id);
           const v = d ? lowestFixed(fixedJson(d, ref), ref.version, 'go') : null;
-          if (v !== null && !fixes.has(`${ref.name}@${v}`)) fixes.set(`${ref.name}@${v}`, { name: ref.name, version: v, advisory: id });
+          const top = newest.get(ref.name);
+          if (v === null || (top !== undefined && compareVersions(v, top, 'go') < 0)) continue; // the fix itself may be the newest
+          if (!fixes.has(`${ref.name}@${v}`)) fixes.set(`${ref.name}@${v}`, { name: ref.name, version: v, advisory: id });
         }
       }
       // A fix that is itself denied (global block or publish-time conflict) carries nothing: the same deny

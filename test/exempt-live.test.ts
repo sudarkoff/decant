@@ -50,9 +50,9 @@ const record = (id: string, ecosystem: string, name: string, fixed: string) => (
   affected: [{ package: { ecosystem, name }, ranges: [{ type: 'SEMVER', events: [{ introduced: '0' }, { fixed }] }] }],
 });
 
-async function served(project: string, eco: Ecosystem, name: string, version: string) {
-  await e.DB.prepare("INSERT OR IGNORE INTO serve_log (project_id, eco, name, version, day) VALUES (?, ?, ?, ?, '2026-12-01')")
-    .bind(project, eco, name, version)
+async function served(project: string, eco: Ecosystem, name: string, version: string, day = '2026-12-01') {
+  await e.DB.prepare('INSERT OR IGNORE INTO serve_log (project_id, eco, name, version, day) VALUES (?, ?, ?, ?, ?)')
+    .bind(project, eco, name, version, day)
     .run();
 }
 
@@ -258,6 +258,32 @@ describe('live path: Go, and requirements carried by a Go fix', () => {
     expect(rs.map((r) => r.status)).toEqual([200, 200, 200]);
     // NET's and CRYPTO's package refreshes, and one project refresh shared by both CRYPTO requests.
     expect(c.f.calls.filter((u) => u.endsWith('/v1/querybatch')).length).toBe(3);
+  });
+
+  it('fixes for versions the project has already moved past do not crowd out the current fix (go.mod read cap)', async () => {
+    const m = mods('lvgocap');
+    const tok = (await seedProject(e, 'lv-go-cap')).read;
+    await served('lv-go-cap', 'go', m.NET, 'v0.62.0');
+    await served('lv-go-cap', 'go', m.CRYPTO, 'v0.39.0');
+    // Twelve modules installed more recently, each at an old vulnerable version and at a newer one past its fix.
+    const noise = Array.from({ length: 12 }, (_, i) => `golang.org/x/lvgocapold${i}`);
+    for (const n of noise) {
+      await served('lv-go-cap', 'go', n, 'v1.0.0', '2026-12-05');
+      await served('lv-go-cap', 'go', n, 'v1.5.0', '2026-12-05');
+    }
+    const ids = Object.fromEntries(noise.map((n, i) => [n, `GO-2026-90${String(i).padStart(2, '0')}`]));
+    const osv: Osv = {
+      up: true,
+      vulns: (eco, n, v) => (eco !== 'Go' ? [] : n === m.NET && v === '0.62.0' ? ['GO-2026-7051'] : ids[n] && v === '1.0.0' ? [ids[n]!] : []),
+    };
+    const records: Record<string, unknown> = { 'GO-2026-7051': record('GO-2026-7051', 'Go', m.NET, '0.64.0') };
+    for (const n of noise) records[ids[n]!] = record(ids[n]!, 'Go', n, '1.1.0');
+    const c = client(tok, { ...m.routes, ...osvRoutes(osv, records) });
+    // The fix itself was already fetched (so it is now the newest NET installed): it still carries.
+    await served('lv-go-cap', 'go', m.NET, 'v0.64.0', '2026-12-06');
+    expect((await c.get(`/go/${m.CRYPTO}/@v/v0.40.0.mod`)).status).toBe(200);
+    // Only the current fix's go.mod is read: the noise fixes (v1.1.0, below v1.5.0 already installed) are skipped.
+    expect(c.f.calls.filter((u) => u.endsWith('.mod') && u.includes('lvgocapold'))).toEqual([]);
   });
 
   it('a module the project never installed stays in cooldown even when the fix requires it', async () => {
