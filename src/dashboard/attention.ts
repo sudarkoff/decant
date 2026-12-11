@@ -1,8 +1,10 @@
 import type { Ecosystem, Env } from '../types';
 import { parsePolicy } from '../policy/schema';
 import { verdictDetails } from '../verdict-details';
-import { compareVersions, parseVersion } from '../semver';
+import { lowestFixed } from '../semver';
 import { INSTALLED_CHUNK, SCOPE, windowDays } from './queries';
+
+export { lowestFixed };
 
 export type Kind = 'malicious' | 'blocked' | 'vuln' | 'flagged' | 'conflict' | 'silent';
 /** A link the page may render: built here, only to osv.dev, www.npmjs.com, pkg.go.dev, hub.docker.com or github.com. */
@@ -75,17 +77,6 @@ const advisoryLink = (id: string): Link => ({ label: 'Advisory', url: `https://o
 /** An open-PR search in the project's repo; null when the repo is unknown or not owner/name. */
 const prLink = (repo: string | null, label: string, query: string): Link | null =>
   repo !== null && REPO_RE.test(repo) ? { label, url: `https://github.com/${repo}/pulls?q=${query}` } : null;
-
-/** The lowest of `fixed` above `installed`, or null (none above, list unknown, or installed does not parse). */
-export function lowestFixed(fixed: string[] | null, installed: string, eco: Ecosystem): string | null {
-  if (!fixed || parseVersion(installed, eco) === null) return null;
-  let best: string | null = null;
-  for (const f of fixed) {
-    if (parseVersion(f, eco) === null || compareVersions(f, installed, eco) <= 0) continue;
-    if (best === null || compareVersions(f, best, eco) < 0) best = f;
-  }
-  return best;
-}
 
 const parseJson = (s: string | null): unknown => {
   if (s === null) return null;

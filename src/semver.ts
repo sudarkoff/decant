@@ -70,3 +70,14 @@ export function isPrerelease(v: string, eco: Ecosystem): boolean {
   const p = parseVersion(v, eco);
   return p !== null && p.pre.length > 0;
 }
+
+/** The lowest of `fixed` above `installed`, or null (none above, list unknown, or installed does not parse). */
+export function lowestFixed(fixed: string[] | null, installed: string, eco: Ecosystem): string | null {
+  if (!fixed || parseVersion(installed, eco) === null) return null;
+  let best: string | null = null;
+  for (const f of fixed) {
+    if (parseVersion(f, eco) === null || compareVersions(f, installed, eco) <= 0) continue;
+    if (best === null || compareVersions(f, best, eco) < 0) best = f;
+  }
+  return best;
+}
