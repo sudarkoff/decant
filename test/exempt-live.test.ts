@@ -224,6 +224,14 @@ describe('live path: Go, and requirements carried by a Go fix', () => {
     expect(batches()).toBe(1); // rate-limited per project
   });
 
+  it('concurrent requests (go mod download) share one refresh instead of seeing it rate-limited', async () => {
+    const { c, NET, CRYPTO } = await setup('lv-go-par');
+    const rs = await Promise.all([c.get(`/go/${NET}/@v/v0.64.0.mod`), c.get(`/go/${CRYPTO}/@v/v0.40.0.mod`), c.get(`/go/${CRYPTO}/@v/v0.40.0.info`)]);
+    expect(rs.map((r) => r.status)).toEqual([200, 200, 200]);
+    // NET's package refresh, and one project refresh shared by both CRYPTO requests.
+    expect(c.f.calls.filter((u) => u.endsWith('/v1/querybatch')).length).toBe(2);
+  });
+
   it('OSV down: neither the fix nor its requirement is served', async () => {
     const { c, NET, CRYPTO } = await setup('lv-go-down', false);
     vi.spyOn(console, 'warn').mockImplementation(() => {});
