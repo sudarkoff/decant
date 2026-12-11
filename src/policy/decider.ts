@@ -36,6 +36,8 @@ export { clearDecisionCaches, FACTS_TTL_MS, forgetDenied, POLICY_TTL_MS, type Ve
  * (after d1-retry's retries) the error propagates and the request fails closed.
  */
 const DEFAULT_COOLDOWN_DAYS = 7;
+/** At most this many (installed version, advisory) rows feed one package's exemptions; the rest are ignored. */
+export const EXEMPT_ROWS = 200;
 
 export interface Loaded {
   /** `extra`: an exemption found outside the stored path (the Go carried path, exempt-live.ts). */
@@ -109,14 +111,19 @@ export async function loadDecision(
     );
     at.exempt = stmts.length;
     // This package's advisories (with known fixes) on the versions this project installed in the window.
-    // Driven from vulns (a primary-key range, empty for most packages), then one serve_log primary-key probe per row.
+    // Driven from this project's serve_log range (CROSS JOIN fixes the order), then vulns primary-key probes;
+    // the leading EXISTS is one index probe that skips serve_log for packages with no vulns rows at all.
+    // Bounded: rows past EXEMPT_ROWS are dropped, which can only drop exemptions (fail closed).
     stmts.push(
       db.prepare(
-        `SELECT v.version AS version, v.id AS id, v.fixed_versions AS fixed FROM vulns v
-         WHERE v.eco = ?1 AND v.name = ?2 AND v.fixed_versions IS NOT NULL AND v.id NOT LIKE 'MAL-%'
-           AND EXISTS (SELECT 1 FROM serve_log s WHERE s.project_id = ?3 AND s.eco = ?1 AND s.name = ?2
-                         AND s.version = v.version AND s.day >= ?4)`,
-      ).bind(eco, name, rc.projectId, servedSince(now)),
+        `SELECT DISTINCT v.version AS version, v.id AS id, v.fixed_versions AS fixed
+         FROM serve_log s CROSS JOIN vulns v
+         WHERE EXISTS (SELECT 1 FROM vulns WHERE eco = ?1 AND name = ?2)
+           AND s.project_id = ?3 AND s.eco = ?1 AND s.name = ?2 AND s.day >= ?4
+           AND v.eco = ?1 AND v.name = ?2 AND v.version = s.version
+           AND v.fixed_versions IS NOT NULL AND v.id NOT LIKE 'MAL-%'
+         LIMIT ?5`,
+      ).bind(eco, name, rc.projectId, servedSince(now), EXEMPT_ROWS),
     );
   }
   if (!deny) {

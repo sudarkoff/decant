@@ -141,6 +141,31 @@ describe('decider: stored security-fix exemptions', () => {
     expect(l2.decide('1.0.1', pin)).toBe('allow');
   });
 
+  it('the read is driven by this project\'s installs, not by every vulns row of the package', async () => {
+    const p = 'ex-bound';
+    await seedProject(e, p);
+    const name = 'ex-bound-pkg';
+    // 400 advisory rows on versions this project never installed (other projects' history).
+    await e.DB.prepare(
+      `INSERT INTO vulns (eco, name, version, id, severity, summary, checked_at, fixed_versions)
+       SELECT 'npm', ?1, '0.' || value || '.0', 'GHSA-n' || value, 'high', '', 'x', '["9.9.9"]' FROM json_each(?2)`,
+    ).bind(name, JSON.stringify(Array.from({ length: 400 }, (_, i) => i))).run();
+    await served(p, 'npm', name, '1.0.0');
+    await vuln('npm', name, '1.0.0', 'GHSA-mine', ['1.0.1']);
+    const rows: number[] = [];
+    const db = e.DB;
+    const spy: D1Database = Object.assign(Object.create(db) as D1Database, {
+      batch: async (stmts: D1PreparedStatement[]) => {
+        const res = await db.batch(stmts);
+        for (const r of res) rows.push(r.meta.rows_read ?? 0);
+        return res;
+      },
+    });
+    const l = await loadDecision({ ...e, DB: spy }, deps(), rc(p), 'npm', name);
+    expect(l.decide('1.0.1', pin)).toBe('allow');
+    expect(Math.max(...rows)).toBeLessThan(20);
+  });
+
   it('works for Go versions (fixed versions carry the v prefix)', async () => {
     const p = 'ex-go';
     await seedProject(e, p);
