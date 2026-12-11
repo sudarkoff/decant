@@ -27,7 +27,7 @@ export const REFRESH_TTL_MS = 10 * 60_000;
 /** OSV advisory records fetched per refresh (each is a subrequest); the rest keep their stored details. */
 const MAX_DETAIL_FETCHES = 20;
 /** go.mod files read per carried refresh (each is an R2 read, and an upstream fetch the first time). */
-const MAX_GOMOD_FETCHES = 10;
+const MAX_GOMOD_FETCHES = 25;
 /** OSV querybatch takes at most 1000 queries: the most recently installed Go versions, one batch. */
 const MAX_GO_REFS = 1000;
 const REQUIRES_TTL_MS = 24 * 60 * 60_000;
@@ -168,7 +168,7 @@ function carried(env: Env, deps: Deps, projectId: string, goMod: GoModReader): P
         const cur = newest.get(ref.name);
         if (parseVersion(ref.version, 'go') && (cur === undefined || compareVersions(ref.version, cur, 'go') > 0)) newest.set(ref.name, ref.version);
       }
-      const fixes = new Map<string, { name: string; version: string; advisory: string }>();
+      const best = new Map<string, { name: string; version: string; advisory: string }>();
       for (const ref of refs) {
         for (const id of fresh.hits.get(formatPackageId(ref)) ?? []) {
           if (id.startsWith('MAL-')) continue;
@@ -176,9 +176,12 @@ function carried(env: Env, deps: Deps, projectId: string, goMod: GoModReader): P
           const v = d ? lowestFixed(fixedJson(d, ref), ref.version, 'go') : null;
           const top = newest.get(ref.name);
           if (v === null || (top !== undefined && compareVersions(v, top, 'go') < 0)) continue; // the fix itself may be the newest
-          if (!fixes.has(`${ref.name}@${v}`)) fixes.set(`${ref.name}@${v}`, { name: ref.name, version: v, advisory: id });
+          // One fix per module, the highest: a lower one's requirements are older and already superseded.
+          const cur = best.get(ref.name);
+          if (cur === undefined || compareVersions(v, cur.version, 'go') > 0) best.set(ref.name, { name: ref.name, version: v, advisory: id });
         }
       }
+      const fixes = new Map<string, { name: string; version: string; advisory: string }>([...best.values()].map((f) => [`${f.name}@${f.version}`, f]));
       // A fix that is itself denied (global block or publish-time conflict) carries nothing: the same deny
       // set loadDecision uses. If it cannot be read, the whole refresh fails closed (the catch below).
       if (fixes.size > 0) {

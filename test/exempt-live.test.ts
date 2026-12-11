@@ -286,6 +286,31 @@ describe('live path: Go, and requirements carried by a Go fix', () => {
     expect(c.f.calls.filter((u) => u.endsWith('.mod') && u.includes('lvgocapold'))).toEqual([]);
   });
 
+  it('more current fixes than the old cap still reach the one that matters; only the highest fix per module is read', async () => {
+    const m = mods('lvgomany');
+    const tok = (await seedProject(e, 'lv-go-many')).read;
+    await served('lv-go-many', 'go', m.NET, 'v0.62.0');
+    await served('lv-go-many', 'go', m.CRYPTO, 'v0.39.0');
+    // Twelve modules installed more recently, each with an open fix; one of them has two (v1.1.0 and v1.3.0).
+    const noise = Array.from({ length: 12 }, (_, i) => `golang.org/x/lvgomanyold${i}`);
+    for (const n of noise) await served('lv-go-many', 'go', n, 'v1.0.0', '2026-12-05');
+    await served('lv-go-many', 'go', noise[0]!, 'v1.2.0', '2026-12-05');
+    const ids = Object.fromEntries(noise.map((n, i) => [n, `GO-2026-91${String(i).padStart(2, '0')}`]));
+    const osv: Osv = {
+      up: true,
+      vulns: (eco, n, v) =>
+        eco !== 'Go' ? [] : n === m.NET && v === '0.62.0' ? ['GO-2026-7051'] : n === noise[0] && v === '1.2.0' ? ['GO-2026-9199'] : ids[n] && v === '1.0.0' ? [ids[n]!] : [],
+    };
+    const records: Record<string, unknown> = {
+      'GO-2026-7051': record('GO-2026-7051', 'Go', m.NET, '0.64.0'),
+      'GO-2026-9199': record('GO-2026-9199', 'Go', noise[0]!, '1.3.0'),
+    };
+    for (const n of noise) records[ids[n]!] = record(ids[n]!, 'Go', n, '1.1.0');
+    const c = client(tok, { ...m.routes, ...osvRoutes(osv, records) });
+    expect((await c.get(`/go/${m.CRYPTO}/@v/v0.40.0.mod`)).status).toBe(200);
+    expect(c.f.calls.filter((u) => u.includes(`${noise[0]}/@v/`) && u.endsWith('.mod'))).toEqual([`${PROXY}/${noise[0]}/@v/v1.3.0.mod`]);
+  });
+
   it('a module the project never installed stays in cooldown even when the fix requires it', async () => {
     const { c, NET, CRYPTO, NEW } = await setup('lv-go-new');
     expect((await c.get(`/go/${CRYPTO}/@v/v0.40.0.mod`)).status).toBe(200);
