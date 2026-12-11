@@ -1,6 +1,7 @@
 import type { RequestCtx } from '../auth';
 import { json } from '../http';
 import { loadDecision, type VersionState } from '../policy/decider';
+import { retryHidden } from '../policy/exempt-live';
 import { osvMalicious, storedObject } from '../policy/first-serve';
 import { logServe, markStored, pinnedFrom, pinPublishTimes, type PinnedTime } from '../policy/store';
 import { notePackageLatest, outcomeOf, recordRequest, tagOutcome } from '../stats/record';
@@ -254,7 +255,9 @@ async function handleTarball(
     state = pin ? { ...pin, storedAt: null, osvCheckedAt: null } : null;
   }
 
-  const d = loaded.decide(version, state);
+  let d = loaded.decide(version, state);
+  // In cooldown: a security fix may skip it once OSV is asked (rate-limited; never for listings).
+  if (d === 'hidden' && state) d = await retryHidden(env, deps, rc, 'npm', name, version, state, loaded);
   if (d !== 'allow') return notAvailable(id, d === 'blocked');
 
   const serve = () => ctx.waitUntil(logServe(env, rc.projectId, ref, now).catch(() => console.warn(`serve log failed ${id}`)));
