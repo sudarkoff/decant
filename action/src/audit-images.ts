@@ -4,6 +4,7 @@ import { isKnownRegistry, ociClient } from '../../src/oci';
 import type { Severity } from '../../src/policy/schema';
 import type { DecantClient } from './decant-client';
 import type { ActionDeps } from './deps';
+import { isOfficialImage } from './docker-gate';
 import { findDockerfiles, parseDockerfile } from './dockerfile';
 import { warning } from './gh-io';
 import { GRYPE_VERSION, grypeArch, grypeEnv, grypeVerdict, installGrype, isSerious, scanImage, type GrypeFinding } from './grype';
@@ -12,6 +13,9 @@ import { GRYPE_VERSION, grypeArch, grypeEnv, grypeVerdict, installGrype, isSerio
 export const IMAGES_REF = 'audit-images';
 const safe = (s: string) => s.replace(/[^A-Za-z0-9@._~/+:-]/g, '?');
 const short = (d: string) => d.slice(0, 'sha256:'.length + 12);
+
+/** Said next to every bump that skipped the cooldown as a security fix (summary and PR body). */
+export const SKIPPED_NOTE = 'cooldown skipped as a security fix; needs a person to merge';
 
 export type ImageBump = {
   name: string;
@@ -25,6 +29,8 @@ export type ImageBump = {
   severity: Severity;
   /** Repo-relative Dockerfiles changed. */
   files: string[];
+  /** The new digest was still in cooldown and skipped it as a security fix: the PR must never auto-merge. */
+  cooldownSkipped: boolean;
 };
 
 export type ImageAudit = {
@@ -44,8 +50,9 @@ const SEV_ORDER: Severity[] = ['critical', 'high', 'moderate', 'low'];
  * The daily image audit. Re-scans every pinned base image in use (Docker Hub and ghcr.io) with Grype and
  * stores the verdicts, so new advisories reach the dashboard. For each `tag@digest`, resolves what the tag
  * points at now; decant records that digest (verifying it and starting its cooldown clock) and it becomes a
- * bump candidate once it has cleared the cooldown, or while still in it when it is a security fix (removes a
- * fixable High/Critical finding and introduces none, as the PR gate checks). A candidate ships only if it removes
+ * bump candidate once it has cleared the cooldown, or, for a Docker Official Image, while still in it when it is a
+ * security fix (removes a fixable High/Critical finding and introduces none, as the PR gate checks); such a bump
+ * never auto-merges. A candidate ships only if it removes
  * at least one High or Critical finding of the pinned digest. Bumps go in the run's single security PR.
  */
 export async function auditImages(deps: ActionDeps, client: DecantClient, wd: string, repoPath: (abs: string) => string): Promise<ImageAudit> {
@@ -141,7 +148,8 @@ export async function auditImages(deps: ActionDeps, client: DecantClient, wd: st
     const why = !d ? 'no decision' : d.decision === 'blocked' ? 'blocked' : d.eligibleAt ? `cooldown until ${d.eligibleAt.slice(0, 10)}` : 'not verified yet';
     const waiting = () => lines.push(`- ${label}: newer digest waiting (${why})`);
     // Still in cooldown (a verified clock): it may skip the cooldown as a security fix, decided below.
-    const cooling = d?.decision === 'cooldown' && d.clock !== 'unverified' && d.eligibleAt !== null;
+    // Only Docker Official Images (docker.io/library/) may; any other repository waits out the full cooldown.
+    const cooling = d?.decision === 'cooldown' && d.clock !== 'unverified' && d.eligibleAt !== null && isOfficialImage(g.name);
     if (!d || (d.decision !== 'allow' && !cooling)) {
       waiting();
       continue;
@@ -193,8 +201,8 @@ export async function auditImages(deps: ActionDeps, client: DecantClient, wd: st
     }
     for (const [rel, t] of pending) edited.set(rel, t);
     const severity = SEV_ORDER.find((s) => fixes.some((f) => f.severity === s)) ?? 'high';
-    bumps.push({ name: g.name, tag: g.tag, from: g.digest, to, fixes, introduced, severity, files: [...new Set(g.uses.map((u) => repoPath(join(wd, u.rel))))] });
-    lines.push(`- ${label}: bump fixes ${fixes.map((f) => safe(f.id)).join(', ')}${cooling ? ` (cooldown skipped: security fix; ${why})` : ''}`);
+    bumps.push({ name: g.name, tag: g.tag, from: g.digest, to, fixes, introduced, severity, files: [...new Set(g.uses.map((u) => repoPath(join(wd, u.rel))))], cooldownSkipped: cooling });
+    lines.push(`- ${label}: bump fixes ${fixes.map((f) => safe(f.id)).join(', ')}${cooling ? ` (${SKIPPED_NOTE})` : ''}`);
   }
   const files = [...edited].map(([rel, contents]) => ({ path: repoPath(join(wd, rel)), contents }));
   return { bumps, files, lines };

@@ -998,7 +998,7 @@ __export(audit_exports, {
   run: () => run2
 });
 import { createHash as createHash2, randomUUID as randomUUID2 } from "node:crypto";
-import { dirname, isAbsolute as isAbsolute2, join as join3, relative as relative2, resolve as resolve2 } from "node:path";
+import { dirname, isAbsolute as isAbsolute2, join as join4, relative as relative2, resolve as resolve2 } from "node:path";
 
 // src/semver.ts
 var NUM = "(0|[1-9]\\d*)";
@@ -1053,7 +1053,7 @@ function compareVersions(a, b, eco) {
 }
 
 // action/src/audit-images.ts
-import { join as join2 } from "node:path";
+import { join as join3 } from "node:path";
 
 // src/oci.ts
 var MANIFEST_ACCEPT = [
@@ -1267,6 +1267,10 @@ function ociClient(o) {
     verifyDigest: (name, digest) => manifest(name, digest)
   };
 }
+
+// action/src/docker-gate.ts
+import { join as join2 } from "node:path";
+import { tmpdir } from "node:os";
 
 // action/src/dockerfile.ts
 var TAG_RE2 = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/;
@@ -1722,6 +1726,17 @@ async function findDockerfiles(root, fs) {
   return { files: files.sort(), symlinks: symlinks.sort() };
 }
 
+// action/src/git.ts
+var SHA_RE = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
+async function fileAtCommit(deps, wd, sha, rel) {
+  const r = await deps.exec("git", ["show", `${sha}:./${rel}`], { cwd: wd });
+  if (r.code === 0) return r.stdout;
+  if (/does not exist in|exists on disk, but not in/.test(r.stderr)) return null;
+  throw new Error(
+    `git show ${sha.slice(0, 12)}:${rel} failed: ${r.stderr.trim().slice(0, 300)} (actions/checkout needs fetch-depth: 0)`
+  );
+}
+
 // action/src/grype.ts
 import { createHash } from "node:crypto";
 var GRYPE_VERSION = "0.121.3";
@@ -1822,28 +1837,271 @@ function grypeVerdict(r) {
   return { result: serious.length ? "flagged" : "clean", details: serious };
 }
 
+// action/src/docker-gate.ts
+var safe2 = (s) => s.replace(/[^A-Za-z0-9@._~/+:-]/g, "?");
+var safeLine = (s) => s.replace(/[^A-Za-z0-9@._~/+:= #=$-]/g, "?");
+var safeText = (s) => s.replace(/\s+/g, " ").replace(/[^A-Za-z0-9._~/+:,;=!?#%&*()'"{}$^@ -]/g, "?");
+var MAX_IMAGES = 200;
+var MAX_LISTED = 5;
+var fmtTime = (iso) => `${iso.slice(0, 16).replace("T", " ")} UTC`;
+function findingList(fs) {
+  const shown = fs.slice(0, MAX_LISTED).map((f) => `${safe2(f.id)} (${safe2(f.package)} ${safe2(f.version)}${f.fixed.length ? ` \u2192 ${safe2(f.fixed[0])}` : ""})`);
+  return `${shown.join(", ")}${fs.length > MAX_LISTED ? `, +${fs.length - MAX_LISTED} more` : ""}`;
+}
+function pinned(f, digest) {
+  const base = f.text.replace(/@sha256:[0-9a-f]*$/, "");
+  if (f.syntax) return `# syntax=${base}@${digest}`;
+  if (f.via === "copy") return `COPY --from=${base}@${digest}`;
+  if (f.via === "mount") return `RUN --mount=from=${base}@${digest}`;
+  return `FROM ${f.platform ? `--platform=${f.platform} ` : ""}${base}@${digest}`;
+}
+var isOfficialImage = (name) => name.startsWith("docker.io/library/");
+async function changedDockerfiles(deps, wd, baseSha) {
+  const tree = await findDockerfiles(wd, deps.fs);
+  const changed = [];
+  const unchanged = [];
+  for (const rel of tree.files) {
+    if (await fileAtCommit(deps, wd, baseSha, rel) !== await deps.fs.readFile(join2(wd, rel))) changed.push(rel);
+    else unchanged.push(rel);
+  }
+  return { changed, unchanged, symlinks: tree.symlinks };
+}
+async function dockerGate(o) {
+  const { deps, wd, baseSha, ref, client } = o;
+  const env = deps.env;
+  const rows = [];
+  const files = await changedDockerfiles(deps, wd, baseSha);
+  if (files.symlinks.length) return { rows, fatal: `symlinked Dockerfile or directory (${files.symlinks.map(safe2).join(", ")}); decant does not scan through symlinks` };
+  if (!files.changed.length) return { rows, fatal: null };
+  const atBase = /* @__PURE__ */ new Set();
+  const addBase = (text) => {
+    if (text === null) return;
+    for (const f of parseDockerfile(text).froms) if (f.kind === "image" && f.ref?.digest) atBase.add(`${f.ref.name}@${f.ref.digest}`);
+  };
+  for (const rel of files.unchanged) addBase(await deps.fs.readFile(join2(wd, rel)));
+  const baseDigests = /* @__PURE__ */ new Map();
+  for (const rel of files.changed) {
+    const text = await fileAtCommit(deps, wd, baseSha, rel);
+    addBase(text);
+    const m = /* @__PURE__ */ new Map();
+    for (const f of text === null ? [] : parseDockerfile(text).froms) {
+      if (f.kind === "image" && f.ref?.digest) m.set(f.ref.name, (m.get(f.ref.name) ?? /* @__PURE__ */ new Set()).add(f.ref.digest));
+    }
+    baseDigests.set(rel, m);
+  }
+  const headDigests = /* @__PURE__ */ new Map();
+  const oci = ociClient({ fetch: deps.fetch });
+  const candidates = /* @__PURE__ */ new Map();
+  for (const rel of files.changed) {
+    const parsed = parseDockerfile(await deps.fs.readFile(join2(wd, rel)));
+    headDigests.set(rel, new Set(parsed.froms.flatMap((f) => f.kind === "image" && f.ref?.digest ? [`${f.ref.name}@${f.ref.digest}`] : [])));
+    for (const e of parsed.errors) {
+      rows.push({ file: rel, line: Number(/^line (\d+)/.exec(e)?.[1] ?? 0), image: "\u2014", cooldown: "\u2014", grype: "\u2014", problems: ["cannot read this line (see log)"], notes: [] });
+      error(safeText(e.replace(/^line (\d+): /, `${rel}:$1: `)), join2(wd, rel));
+    }
+    for (const a of parsed.argLines ?? []) {
+      warning(`${safe2(rel)}:${a.line}: --mount value comes from ${a.args.map((x) => `ARG ${safe2(x)}`).join(", ")}; a --build-arg at build time bypasses this check`, join2(wd, rel));
+    }
+    for (const f of parsed.froms) {
+      if (f.args?.length) {
+        warning(
+          `${safe2(rel)}:${f.line}: value comes from ${f.args.map((a) => `ARG ${safe2(a)}`).join(", ")}; a --build-arg at build time bypasses this check`,
+          join2(wd, rel)
+        );
+      }
+      if (f.kind !== "image" || !f.ref) continue;
+      const r = f.ref;
+      if (r.digest) {
+        const k = `${r.name}@${r.digest}`;
+        if (atBase.has(k)) continue;
+        const c = candidates.get(k) ?? { name: r.name, digest: r.digest, platform: f.platform, uses: [] };
+        c.uses.push({ file: rel, line: f.line });
+        candidates.set(k, c);
+        continue;
+      }
+      const res = await oci.resolveTag(r.name, r.tag ?? "latest");
+      const fix = res.status === "ok" ? `pin it: \`${safeLine(pinned(f, res.digest))}\`` : res.status === "unsupported" ? `can't resolve: registry ${safe2(r.registry)} is not supported; pin the digest you build from` : res.status === "denied" ? "can't resolve: anonymous pull refused (private image?); pin the digest you build from" : `can't resolve the tag (${res.status === "not-found" ? "not found" : safeText(res.message)})`;
+      const what = f.syntax ? "syntax frontend image is not pinned by digest" : f.via ? `${f.via === "copy" ? "COPY --from" : "RUN --mount from"} image is not pinned by digest` : "not pinned by digest";
+      rows.push({ file: rel, line: f.line, image: safe2(f.text), cooldown: "\u2014", grype: "\u2014", problems: [`${what}; ${fix}`], notes: [] });
+      error(`${safe2(rel)}:${f.line}: ${safe2(f.text)} is ${what}; ${fix.replace(/`/g, "")}`, join2(wd, rel));
+    }
+  }
+  if (candidates.size > MAX_IMAGES) return { rows, fatal: `too many new image digests (${candidates.size}); split the change` };
+  if (!candidates.size) return { rows, fatal: null };
+  const list = [...candidates.values()];
+  const reply = await client.images(ref, list.map((c) => ({ name: c.name, digest: c.digest })));
+  const decisions = new Map(reply.images.map((d) => [`${d.name}@${d.digest}`, d]));
+  let installed = null;
+  const grype = () => installed ??= installGrype(deps.fetch, deps.exec, deps.fs, `${env.RUNNER_TEMP || tmpdir()}/decant-grype`, grypeArch(env.DECANT_GRYPE_PLATFORM || process.platform, env.DECANT_GRYPE_ARCH || process.arch)).then((g) => g.bin);
+  const grypeEnvs = grypeEnv(`${env.RUNNER_TEMP || tmpdir()}/decant-grype-db`);
+  const replacedScans = /* @__PURE__ */ new Map();
+  const scanReplaced = (name, digest, platform) => {
+    const k = `${name}@${digest}`;
+    let s = replacedScans.get(k);
+    if (!s) {
+      s = grype().then((bin) => scanImage(deps.exec, bin, name, digest, grypeEnvs, platform)).catch((e) => {
+        warning(`${safe2(k)}: replaced digest not scanned: ${safeText(e.message).slice(0, 200)}`);
+        return null;
+      });
+      replacedScans.set(k, s);
+    }
+    return s;
+  };
+  const replaced = (c) => {
+    const out = /* @__PURE__ */ new Set();
+    for (const u of c.uses) {
+      for (const dg of baseDigests.get(u.file)?.get(c.name) ?? []) {
+        if (dg !== c.digest && !headDigests.get(u.file)?.has(`${c.name}@${dg}`)) out.add(dg);
+      }
+    }
+    return [...out];
+  };
+  const securityFix = async (c, after) => {
+    const olds = replaced(c);
+    if (!olds.length) return null;
+    const afterIds = new Set(after.findings.map((f) => f.id));
+    const removed = /* @__PURE__ */ new Set();
+    for (const dg of olds) {
+      const before = await scanReplaced(c.name, dg, c.platform);
+      if (before === null) return null;
+      const fixes = before.failing.filter((f) => !afterIds.has(f.id));
+      if (!fixes.length) return null;
+      const had = new Set(before.findings.map((f) => `${f.id}\0${f.package}`));
+      if (after.findings.some((f) => isSerious(f) && !had.has(`${f.id}\0${f.package}`))) return null;
+      for (const f of fixes) removed.add(f.id);
+    }
+    return [...removed];
+  };
+  for (const c of list) {
+    const id = formatPackageId({ eco: "docker", name: c.name, version: c.digest });
+    const use = c.uses[0];
+    const row = { file: use.file, line: use.line, image: safe2(`${c.name}@${c.digest}`), cooldown: "\u2014", grype: "\u2014", problems: [], notes: [] };
+    rows.push(row);
+    if (c.uses.length > 1) row.notes.push(`also ${c.uses.slice(1).map((u) => `${safe2(u.file)}:${u.line}`).join(", ")}`);
+    const d = decisions.get(`${c.name}@${c.digest}`);
+    if (!d) {
+      row.problems.push("decant returned no decision");
+      continue;
+    }
+    if (d.decision === "blocked") {
+      row.cooldown = "blocked";
+      row.problems.push(`blocked by decant (${d.blocks.map((b) => `${safe2(b.source)}: ${b.reason.replace(/[|\n<>`]/g, " ").slice(0, 100)}`).join("; ")})`);
+      continue;
+    }
+    if (d.decision === "allow") row.cooldown = d.allowed ? "allowed by policy" : `cleared (first seen ${fmtTime(d.firstSeen)})`;
+    else if (d.clock === "unverified") {
+      row.cooldown = "not verified";
+      row.problems.push(`decant could not verify this digest in the registry (${safeText(d.note ?? "unknown")}); it stays in cooldown until it can`);
+    }
+    const cooling = d.decision === "cooldown" && d.clock !== "unverified";
+    const mayFix = cooling && isOfficialImage(c.name);
+    const cooldownProblem = () => `waiting for cooldown until ${fmtTime(d.eligibleAt)} (first seen by decant ${fmtTime(d.firstSeen)}${d.clock === "project" ? ", this project only" : ""})`;
+    if (cooling) row.cooldown = `until ${fmtTime(d.eligibleAt)}`;
+    const cached = await client.getVerdicts(id);
+    if (cached.some((v) => v.result === "malicious")) row.problems.push(`malicious (${cached.filter((v) => v.result === "malicious").map((v) => safe2(v.scanner)).join(", ")})`);
+    const registry = c.name.slice(0, c.name.indexOf("/"));
+    if (!isKnownRegistry(registry)) {
+      if (cooling) row.problems.push(cooldownProblem());
+      row.grype = "not scanned";
+      if (d.allowed) row.notes.push(`registry ${safe2(registry)} is not scannable; accepted by an allow entry`);
+      else row.problems.push(`not scannable: decant scans Docker Hub and ghcr.io images only; add an allow entry for ${safe2(id)} to accept it`);
+      continue;
+    }
+    try {
+      let res;
+      try {
+        res = await scanImage(deps.exec, await grype(), c.name, c.digest, grypeEnvs, c.platform);
+      } catch (e) {
+        if (cooling) row.problems.push(cooldownProblem());
+        throw e;
+      }
+      if (cooling) {
+        const fix = mayFix ? await securityFix(c, res).catch(() => null) : null;
+        if (fix) {
+          const more = fix.length > MAX_LISTED ? `, +${fix.length - MAX_LISTED} more` : "";
+          row.cooldown = "skipped (security fix)";
+          row.notes.push(`cooldown skipped: security fix (removes ${fix.slice(0, MAX_LISTED).map(safe2).join(", ")}${more})`);
+        } else row.problems.push(cooldownProblem());
+      }
+      const v = grypeVerdict(res);
+      await client.putVerdict({ package: id, scanner: "grype", scannerVersion: GRYPE_VERSION, result: v.result, details: v.details });
+      row.grype = res.failing.length ? `${res.failing.length} fixable High/Critical` : res.unfixed.length ? `${res.unfixed.length} High/Critical, no fix` : "clean";
+      if (res.failing.length) {
+        if (d.allowed && o.acceptVulns?.has(id)) {
+          row.notes.push(`vulnerabilities accepted by policy: ${findingList(res.failing)}`);
+          warning(`${row.image}: ${res.failing.length} fixable High/Critical finding(s) accepted by an allow entry`);
+        } else row.problems.push(`vulnerable: ${findingList(res.failing)}`);
+      }
+      if (res.unfixed.length) {
+        row.notes.push(`no fix yet: ${findingList(res.unfixed)}`);
+        warning(`${row.image}: ${res.unfixed.length} High/Critical finding(s) with no fix yet`);
+      }
+    } catch (e) {
+      row.grype = "scan error";
+      row.problems.push("scan error (see log)");
+      error(`${row.image}: ${safeText(e.message).slice(0, 300)}`);
+    }
+  }
+  return { rows, fatal: null };
+}
+function renderImages(rows, limit = Infinity) {
+  if (!rows.length) return [];
+  const out = ["", "### Base images", "", "| Image | Dockerfile | Cooldown | Grype | Status |", "|---|---|---|---|---|"];
+  let size2 = out.join("\n").length;
+  for (const [i, r] of rows.entries()) {
+    const status = r.problems.length ? `\u274C ${r.problems.join("; ")}` : `\u2705 ${r.notes.length ? r.notes.join("; ") : "ok"}`;
+    const line2 = `| ${r.image === "\u2014" ? "\u2014" : `\`${r.image}\``} | ${safe2(r.file)}:${r.line} | ${r.cooldown} | ${r.grype} | ${status.replace(/\|/g, "\\|")} |`;
+    if (size2 + line2.length + 1 > limit) {
+      out.push(`
+\u2026 and ${rows.length - i} more image row(s) (see the job summary).`);
+      break;
+    }
+    out.push(line2);
+    size2 += line2.length + 1;
+  }
+  return out;
+}
+var OTHER_IMAGE_FILES = /^(?:(?:docker-)?compose(?:\.[\w-]+)?\.ya?ml|fly\.toml)$/;
+async function otherImageFiles(deps, wd) {
+  const out = [];
+  const base = wd.replace(/\/+$/, "");
+  const skip = /* @__PURE__ */ new Set(["node_modules", ".git", "vendor", "testdata"]);
+  async function walk(rel) {
+    for (const e of await deps.fs.readdir(rel ? `${base}/${rel}` : base)) {
+      const r = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isSymlink) continue;
+      if (e.isDir) {
+        if (!skip.has(e.name)) await walk(r);
+      } else if (OTHER_IMAGE_FILES.test(e.name)) out.push(r);
+    }
+  }
+  await walk("");
+  return out.sort();
+}
+
 // action/src/audit-images.ts
 var IMAGES_REF = "audit-images";
-var safe2 = (s) => s.replace(/[^A-Za-z0-9@._~/+:-]/g, "?");
+var safe3 = (s) => s.replace(/[^A-Za-z0-9@._~/+:-]/g, "?");
 var short = (d) => d.slice(0, "sha256:".length + 12);
+var SKIPPED_NOTE = "cooldown skipped as a security fix; needs a person to merge";
 var SEV_ORDER = ["critical", "high", "moderate", "low"];
 async function auditImages(deps, client, wd, repoPath) {
   const env = deps.env;
   const lines = [];
   const tree = await findDockerfiles(wd, deps.fs);
-  for (const l of tree.symlinks) warning(`${safe2(l)}: symlinked Dockerfile or directory; not audited`);
+  for (const l of tree.symlinks) warning(`${safe3(l)}: symlinked Dockerfile or directory; not audited`);
   const groups = /* @__PURE__ */ new Map();
   const texts = /* @__PURE__ */ new Map();
   const unpinned = [];
   for (const rel of tree.files) {
-    const text = await deps.fs.readFile(join2(wd, rel));
+    const text = await deps.fs.readFile(join3(wd, rel));
     texts.set(rel, text);
     const p = parseDockerfile(text);
-    if (p.errors.length) lines.push(`- ${safe2(rel)}: ${p.errors.length} line(s) decant cannot read (the PR scan fails on them)`);
+    if (p.errors.length) lines.push(`- ${safe3(rel)}: ${p.errors.length} line(s) decant cannot read (the PR scan fails on them)`);
     for (const f of p.froms) {
       if (f.kind !== "image" || !f.ref) continue;
       if (!f.ref.digest) {
-        unpinned.push(`${safe2(rel)}:${f.line}`);
+        unpinned.push(`${safe3(rel)}:${f.line}`);
         continue;
       }
       const k = `${f.ref.name}|${f.ref.tag ?? ""}|${f.ref.digest}`;
@@ -1869,7 +2127,7 @@ async function auditImages(deps, client, wd, repoPath) {
           await client.putVerdict({ package: formatPackageId({ eco: "docker", name, version: digest }), scanner: "grype", scannerVersion: GRYPE_VERSION, result: v.result, details: v.details });
           return r.findings;
         } catch (e) {
-          warning(`${safe2(k)}: ${safe2(e.message).slice(0, 200)}`);
+          warning(`${safe3(k)}: ${safe3(e.message).slice(0, 200)}`);
           return null;
         }
       })();
@@ -1880,7 +2138,7 @@ async function auditImages(deps, client, wd, repoPath) {
   const oci = ociClient({ fetch: deps.fetch });
   const candidates = [];
   for (const g of groups.values()) {
-    const label = `\`${safe2(g.name)}${g.tag ? `:${safe2(g.tag)}` : ""}@${short(g.digest)}\``;
+    const label = `\`${safe3(g.name)}${g.tag ? `:${safe3(g.tag)}` : ""}@${short(g.digest)}\``;
     if (!isKnownRegistry(g.name.slice(0, g.name.indexOf("/")))) {
       lines.push(`- ${label}: registry not supported; not scanned`);
       continue;
@@ -1909,11 +2167,11 @@ async function auditImages(deps, client, wd, repoPath) {
   const bumps = [];
   const edited = /* @__PURE__ */ new Map();
   for (const { g, to } of candidates) {
-    const label = `\`${safe2(g.name)}:${safe2(g.tag)}\` ${short(g.digest)} \u2192 ${short(to)}`;
+    const label = `\`${safe3(g.name)}:${safe3(g.tag)}\` ${short(g.digest)} \u2192 ${short(to)}`;
     const d = decision.get(`${g.name}@${to}`);
     const why = !d ? "no decision" : d.decision === "blocked" ? "blocked" : d.eligibleAt ? `cooldown until ${d.eligibleAt.slice(0, 10)}` : "not verified yet";
     const waiting = () => lines.push(`- ${label}: newer digest waiting (${why})`);
-    const cooling = d?.decision === "cooldown" && d.clock !== "unverified" && d.eligibleAt !== null;
+    const cooling = d?.decision === "cooldown" && d.clock !== "unverified" && d.eligibleAt !== null && isOfficialImage(g.name);
     if (!d || d.decision !== "allow" && !cooling) {
       waiting();
       continue;
@@ -1940,7 +2198,7 @@ async function auditImages(deps, client, wd, repoPath) {
       continue;
     }
     if (worse.length) {
-      lines.push(`- ${label}: would introduce ${worse.map((f) => `${safe2(f.id)} (${f.severity})`).join(", ")}; not bumped`);
+      lines.push(`- ${label}: would introduce ${worse.map((f) => `${safe3(f.id)} (${f.severity})`).join(", ")}; not bumped`);
       continue;
     }
     const pending = /* @__PURE__ */ new Map();
@@ -1962,10 +2220,10 @@ async function auditImages(deps, client, wd, repoPath) {
     }
     for (const [rel, t] of pending) edited.set(rel, t);
     const severity = SEV_ORDER.find((s) => fixes.some((f) => f.severity === s)) ?? "high";
-    bumps.push({ name: g.name, tag: g.tag, from: g.digest, to, fixes, introduced, severity, files: [...new Set(g.uses.map((u) => repoPath(join2(wd, u.rel))))] });
-    lines.push(`- ${label}: bump fixes ${fixes.map((f) => safe2(f.id)).join(", ")}${cooling ? ` (cooldown skipped: security fix; ${why})` : ""}`);
+    bumps.push({ name: g.name, tag: g.tag, from: g.digest, to, fixes, introduced, severity, files: [...new Set(g.uses.map((u) => repoPath(join3(wd, u.rel))))], cooldownSkipped: cooling });
+    lines.push(`- ${label}: bump fixes ${fixes.map((f) => safe3(f.id)).join(", ")}${cooling ? ` (${SKIPPED_NOTE})` : ""}`);
   }
-  const files = [...edited].map(([rel, contents]) => ({ path: repoPath(join2(wd, rel)), contents }));
+  const files = [...edited].map(([rel, contents]) => ({ path: repoPath(join3(wd, rel)), contents }));
   return { bumps, files, lines };
 }
 
@@ -2380,7 +2638,7 @@ var ISSUE_LABELS = ["decant:security"];
 var SET_MARKER = /<!-- decant-audit-set: ([0-9a-f]{64}) -->/;
 var NPM_NAME = /^(?:@[A-Za-z0-9~][A-Za-z0-9._~-]*\/)?[A-Za-z0-9~][A-Za-z0-9._~-]*$/;
 var GO_MODULE = /^[A-Za-z0-9][A-Za-z0-9._~+/-]*$/;
-var safe3 = (s) => s.replace(/[^A-Za-z0-9@._~/+:-]/g, "?");
+var safe4 = (s) => s.replace(/[^A-Za-z0-9@._~/+:-]/g, "?");
 var cell = (s, n = 200) => s.replace(/\s+/g, " ").replace(/[|<>]/g, " ").slice(0, n);
 var ymd2 = (d) => d.toISOString().slice(0, 10);
 var isPackageLock = (rel) => rel === "package-lock.json" || rel.endsWith("/package-lock.json");
@@ -2392,7 +2650,7 @@ function line(v, eco) {
 }
 function overrideKey(name, version) {
   const p = parseVersion(version, "npm");
-  if (!p) throw new PkgError("unresolvable", `cannot build an override for ${safe3(name)}@${safe3(version)}`);
+  if (!p) throw new PkgError("unresolvable", `cannot build an override for ${safe4(name)}@${safe4(version)}`);
   return p.major > 0 ? `${name}@^${p.major}` : `${name}@~0.${p.minor}`;
 }
 function auditSetHash(ids) {
@@ -2458,7 +2716,7 @@ async function run2({ deps, inputs }) {
   if (!env.RUNNER_TEMP) return stop("RUNNER_TEMP is not set; decant audit runs on GitHub Actions runners");
   const repo = env.GITHUB_REPOSITORY ?? "";
   const wd = inputs.workingDirectory;
-  const policyAbs = join3(wd, inputs.policyPath);
+  const policyAbs = join4(wd, inputs.policyPath);
   const root = env.GITHUB_WORKSPACE || (isAbsolute2(wd) ? wd : process.cwd());
   const repoPath = (abs) => relative2(resolve2(root), resolve2(root, abs)).split("\\").join("/");
   const policyRel = repoPath(policyAbs);
@@ -2478,7 +2736,7 @@ ${parsed.errors.map((m) => `- ${m}`).join("\n")}`);
   const tree = await findLockfileTree(wd, deps.fs);
   if (tree.symlinks.length) {
     for (const l of tree.symlinks) {
-      const msg = `${join3(wd, l.path)}: ${l.dir ? "symlinked directory" : "lockfile is a symlink"}; not supported`;
+      const msg = `${join4(wd, l.path)}: ${l.dir ? "symlinked directory" : "lockfile is a symlink"}; not supported`;
       error(msg);
       process.stderr.write(`${msg}
 `);
@@ -2487,7 +2745,7 @@ ${parsed.errors.map((m) => `- ${m}`).join("\n")}`);
   }
   const all = [];
   for (const rel of tree.files) {
-    const abs = join3(wd, rel);
+    const abs = join4(wd, rel);
     try {
       const text = await deps.fs.readFile(abs);
       all.push(...isPackageLock(rel) ? parsePackageLock(text, rel, inputs.decantUrl) : parseGoSum(text, rel));
@@ -2528,7 +2786,7 @@ ${parsed.errors.map((m) => `- ${m}`).join("\n")}`);
       const copies = [...g.copies].map(([dep, vs]) => ({ dep, vulns: vs, target: targetFor(vulns, g.eco, g.name, dep.version) }));
       const p = { eco: g.eco, name: g.name, copies, vulns };
       if (!(g.eco === "npm" ? NPM_NAME : GO_MODULE).test(g.name) || g.name.includes("..")) {
-        outcomes.push({ pkg: p, result: "failed", detail: `invalid package name ${safe3(g.name)}` });
+        outcomes.push({ pkg: p, result: "failed", detail: `invalid package name ${safe4(g.name)}` });
       } else pkgs.push(p);
     }
     const client = decant(deps.fetch, inputs.decantUrl, inputs.token, { sleep: deps.sleep });
@@ -2625,7 +2883,7 @@ ${parsed.errors.map((m) => `- ${m}`).join("\n")}`);
       for (const o of outcomes) {
         const detail = o.detail.replace(/\s+/g, " ").replace(/\|/g, "\\|").slice(0, 200);
         lines.push(
-          `| \`${safe3(o.pkg.name)}\` | ${oldsOf(o.pkg).map(safe3).join(", ")} \u2192 ${targetsOf(o.pkg).map(safe3).join(", ")} | ${o.pkg.vulns.map((v) => safe3(v.id)).join(", ")} | ${o.result}${detail ? `: ${detail}` : ""} |`
+          `| \`${safe4(o.pkg.name)}\` | ${oldsOf(o.pkg).map(safe4).join(", ")} \u2192 ${targetsOf(o.pkg).map(safe4).join(", ")} | ${o.pkg.vulns.map((v) => safe4(v.id)).join(", ")} | ${o.result}${detail ? `: ${detail}` : ""} |`
         );
       }
     } else lines.push("No fixable advisories.");
@@ -2736,7 +2994,7 @@ async function applyAll(ctx, pkgs, outcomes, overlayOnly) {
           if (!orig.has(abs)) orig.set(abs, cur);
           if (!before.has(abs)) before.set(abs, cur);
         };
-        const dirs = [...new Set(p.copies.map((c) => dirname(join3(ctx.wd, c.dep.file))))].sort();
+        const dirs = [...new Set(p.copies.map((c) => dirname(join4(ctx.wd, c.dep.file))))].sort();
         try {
           let left = 0;
           for (const dir of dirs) left += (await remaining(ctx, p, dir)).length;
@@ -2754,7 +3012,7 @@ async function applyAll(ctx, pkgs, outcomes, overlayOnly) {
           for (const d of done) {
             const left2 = [];
             for (const dir of d.dirs) left2.push(...await remaining(ctx, d.p, dir));
-            if (left2.length) throw new PkgError("unresolvable", `would regress ${safe3(d.p.name)}: ${left2.join("; ")}`);
+            if (left2.length) throw new PkgError("unresolvable", `would regress ${safe4(d.p.name)}: ${left2.join("; ")}`);
           }
           const ok = /* @__PURE__ */ new Set([...idsOf(p), ...done.flatMap((d) => idsOf(d.p))]);
           const later = new Set(todo.slice(i + 1));
@@ -2767,7 +3025,7 @@ async function applyAll(ctx, pkgs, outcomes, overlayOnly) {
             for (const id of deps2.map((d) => formatPackageId(d))) {
               if (!overlayOnly.has(id) || ok.has(id)) continue;
               const q = targetOf.get(id);
-              if (!q || !later.has(q)) throw new PkgError("unresolvable", `pulls in overlay-only ${safe3(id)}`);
+              if (!q || !later.has(q)) throw new PkgError("unresolvable", `pulls in overlay-only ${safe4(id)}`);
               mine.set(id, q);
             }
           }
@@ -2778,7 +3036,7 @@ async function applyAll(ctx, pkgs, outcomes, overlayOnly) {
           for (const [abs, b] of before) await put(abs, b);
           const msg = redact(e.message, [inputs.token, inputs.githubToken]);
           const result = e instanceof PkgError ? e.result : "failed";
-          if (result === "failed") warning(`${safe3(p.name)}: ${msg}`);
+          if (result === "failed") warning(`${safe4(p.name)}: ${msg}`);
           failed.set(p, { pkg: p, result, detail: msg });
         }
       }
@@ -2789,7 +3047,7 @@ async function applyAll(ctx, pkgs, outcomes, overlayOnly) {
       });
       for (const [p, o] of failed) if (o.result === "failed") dropped.set(p, o);
       if (!bad.length) break;
-      for (const b of bad) dropped.set(b.p, { pkg: b.p, result: "unresolvable", detail: `pulls in overlay-only ${safe3(b.id)}, which did not ship` });
+      for (const b of bad) dropped.set(b.p, { pkg: b.p, result: "unresolvable", detail: `pulls in overlay-only ${safe4(b.id)}, which did not ship` });
     }
     const shipped = new Set(done.map((d) => d.p));
     for (const p of pkgs) outcomes.push(shipped.has(p) ? { pkg: p, result: "fixed", detail: "" } : dropped.get(p) ?? failed.get(p));
@@ -2820,18 +3078,18 @@ function strayOverlayVersions(ctx, fixed, files, overlayOnly) {
   const hits = /* @__PURE__ */ new Set();
   for (const f of files) {
     const deps = isPackageLock(f.path) ? parsePackageLock(f.contents, f.path, ctx.inputs.decantUrl) : /(^|\/)go\.sum$/.test(f.path) ? parseGoSum(f.contents, f.path) : [];
-    for (const d of deps) if (d.version && stray.has(formatPackageId(d))) hits.add(`${safe3(formatPackageId(d))} in ${safe3(f.path)}`);
+    for (const d of deps) if (d.version && stray.has(formatPackageId(d))) hits.add(`${safe4(formatPackageId(d))} in ${safe4(f.path)}`);
   }
   if (hits.size) throw new FatalError(`lockfiles would contain overlay-only versions with no allow entry in this PR: ${[...hits].sort().join(", ")}`);
 }
 async function remaining(ctx, p, dir) {
   if (p.eco === "npm") {
     const left2 = await stale(ctx, `${dir}/package-lock.json`, p);
-    return left2.length ? [`${ctx.repoPath(`${dir}/package-lock.json`)} still locks ${uniqSorted(left2.map((c) => c.dep.version), "npm").map(safe3).join(", ")}`] : [];
+    return left2.length ? [`${ctx.repoPath(`${dir}/package-lock.json`)} still locks ${uniqSorted(left2.map((c) => c.dep.version), "npm").map(safe4).join(", ")}`] : [];
   }
   const sumAbs = `${dir}/go.sum`;
   const left = parseGoSum(await ctx.deps.fs.readFile(sumAbs), sumAbs).filter((d) => d.name === p.name && stillVulnerable(p, d.version));
-  return left.length ? [`${ctx.repoPath(sumAbs)} still has ${left.map((d) => safe3(d.version)).join(", ")}`] : [];
+  return left.length ? [`${ctx.repoPath(sumAbs)} still has ${left.map((d) => safe4(d.version)).join(", ")}`] : [];
 }
 async function reusable(ctx, open, files, hash) {
   const { gh } = ctx;
@@ -2866,9 +3124,10 @@ async function publish(ctx, fixed, changed, open, outcomes, unfixed, bumps = [])
   const sev = maxSev(sevs);
   const majors = fixed.filter((p) => p.copies.some((c) => line(c.dep.version, p.eco) !== line(c.target, p.eco)));
   const approve = SEVERITIES.filter((s) => sevs.includes(s) && ctx.policy.autoShip[s] !== "auto");
-  const auto = !majors.length && !approve.length;
+  const skipped = bumps.filter((b) => b.cooldownSkipped);
+  const auto = !majors.length && !approve.length && !skipped.length;
   const left = outcomes.filter((o) => o.result !== "fixed" && o.result !== "declined");
-  const body = prBody2({ fixed, added, left, unfixed, auto, majors, approve, cooldownDays: ctx.policy.cooldownDays, paths: files.map((f) => f.path), hash, bumps });
+  const body = prBody2({ fixed, added, left, unfixed, auto, majors, skipped, approve, cooldownDays: ctx.policy.cooldownDays, paths: files.map((f) => f.path), hash, bumps });
   const labels = ["decant:security", `decant:${sev}`];
   let pr;
   let what;
@@ -2913,13 +3172,13 @@ async function publish(ctx, fixed, changed, open, outcomes, unfixed, bumps = [])
       warning(`${pr.url}: could not enable auto-merge: ${e.message}`);
       what += " (auto-merge unavailable)";
     }
-  } else if (!auto) what += majors.length ? " (major upgrade: auto-merge disabled)" : " (needs approval)";
+  } else if (!auto) what += majors.length ? " (major upgrade: auto-merge disabled)" : skipped.length ? ` (${SKIPPED_NOTE})` : " (needs approval)";
   notice(`${title}: ${pr.url}`);
   return what;
 }
 function prBody2(b) {
-  const link = (v) => `[${safe3(v.id)}](${advisoryUrl(v.id)})`;
-  const idLink = (id) => `[${safe3(id)}](${advisoryUrl(id)})`;
+  const link = (v) => `[${safe4(v.id)}](${advisoryUrl(v.id)})`;
+  const idLink = (id) => `[${safe4(id)}](${advisoryUrl(id)})`;
   const out = [];
   if (b.fixed.length) {
     out.push(
@@ -2928,7 +3187,7 @@ function prBody2(b) {
       "| Package | From \u2192 To | Advisories | Severity |",
       "|---|---|---|---|",
       ...b.fixed.map(
-        (p) => `| \`${safe3(p.name)}\` | ${oldsOf(p).map(safe3).join(", ")} \u2192 ${targetsOf(p).map(safe3).join(", ")} | ${p.vulns.map(link).join(", ")} | ${maxSev(p.vulns.map(sevOf))} |`
+        (p) => `| \`${safe4(p.name)}\` | ${oldsOf(p).map(safe4).join(", ")} \u2192 ${targetsOf(p).map(safe4).join(", ")} | ${p.vulns.map(link).join(", ")} | ${maxSev(p.vulns.map(sevOf))} |`
       ),
       ""
     );
@@ -2936,16 +3195,16 @@ function prBody2(b) {
   if (b.bumps.length) {
     const short2 = (d) => d.slice(0, "sha256:".length + 12);
     out.push(
-      `Base image digest bumps: ${plural(b.bumps.length, "image", "images")} moved to the digest its tag points at now. Each new digest has cleared the ${b.cooldownDays}-day cooldown (counted from when decant first verified it) and removes the High/Critical findings listed.`,
+      `Base image digest bumps: ${plural(b.bumps.length, "image", "images")} moved to the digest its tag points at now. Each new digest ${b.skipped.length ? `has cleared the ${b.cooldownDays}-day cooldown (counted from when decant first verified it) or is marked as a security fix that skipped it,` : `has cleared the ${b.cooldownDays}-day cooldown (counted from when decant first verified it)`} and removes the High/Critical findings listed.`,
       "",
       "| Image | From \u2192 To | Fixes | Severity |",
       "|---|---|---|---|",
       ...b.bumps.map(
-        (x) => `| \`${safe3(x.name)}:${safe3(x.tag)}\` | ${short2(x.from)} \u2192 ${short2(x.to)} | ${x.fixes.slice(0, 10).map((f) => idLink(f.id)).join(", ")}${x.fixes.length > 10 ? ", \u2026" : ""} | ${x.severity} |`
+        (x) => `| \`${safe4(x.name)}:${safe4(x.tag)}\` | ${short2(x.from)} \u2192 ${short2(x.to)} | ${x.fixes.slice(0, 10).map((f) => idLink(f.id)).join(", ")}${x.fixes.length > 10 ? ", \u2026" : ""} | ${x.severity}${x.cooldownSkipped ? ` (${SKIPPED_NOTE})` : ""} |`
       ),
       ""
     );
-    const intro = b.bumps.flatMap((x) => x.introduced.map((f) => `- \`${safe3(x.name)}:${safe3(x.tag)}\` ${idLink(f.id)} (${f.severity}) in \`${safe3(f.package)}\` ${safe3(f.version)}`));
+    const intro = b.bumps.flatMap((x) => x.introduced.map((f) => `- \`${safe4(x.name)}:${safe4(x.tag)}\` ${idLink(f.id)} (${f.severity}) in \`${safe4(f.package)}\` ${safe4(f.version)}`));
     if (intro.length) out.push("**Introduced by the new digests** (below High; counted for the approval rules):", ...intro.slice(0, 30), ...intro.length > 30 ? [`- \u2026and ${intro.length - 30} more`] : [], "");
   }
   const summaries = b.fixed.flatMap((p) => p.vulns.filter((v) => v.summary).map((v) => `- ${link(v)}: ${cell(v.summary, 200)}`));
@@ -2953,19 +3212,19 @@ function prBody2(b) {
   if (b.left.length) {
     out.push("**Not included** (see the `decant: unfixed advisories` issue):");
     const label = { fixed: "fixed", declined: "declined", unverified: "not verified", unresolvable: "unresolvable", failed: "failed" };
-    for (const o of b.left) out.push(`- \`${safe3(o.pkg.name)}\` ${oldsOf(o.pkg).map(safe3).join(", ")}: ${label[o.result]}: ${cell(o.detail)}`);
+    for (const o of b.left) out.push(`- \`${safe4(o.pkg.name)}\` ${oldsOf(o.pkg).map(safe4).join(", ")}: ${label[o.result]}: ${cell(o.detail)}`);
     out.push("");
   }
   if (b.unfixed.length) {
     const rows = [...new Map(b.unfixed.map((u) => [`${u.vuln.id}|${depKey(u.dep)}`, u])).values()];
     out.push("**No fixed release yet** (tracked in the `decant: unfixed advisories` issue):");
-    for (const u of rows.slice(0, 30)) out.push(`- ${link(u.vuln)} \`${safe3(u.dep.name)}@${safe3(u.dep.version)}\``);
+    for (const u of rows.slice(0, 30)) out.push(`- ${link(u.vuln)} \`${safe4(u.dep.name)}@${safe4(u.dep.version)}\``);
     if (rows.length > 30) out.push(`- \u2026and ${rows.length - 30} more`);
     out.push("");
   }
   if (b.added.length) {
     out.push(
-      `**Cooldown skip:** this PR adds \`allow\` entries for ${b.added.map((a) => `\`${safe3(a.package)}\``).join(", ")}, each citing its advisory, so the fixed versions ship without waiting out the ${b.cooldownDays}-day cooldown. decant honors each only while OSV lists that version as fixed; none is exempt from the scan.`,
+      `**Cooldown skip:** this PR adds \`allow\` entries for ${b.added.map((a) => `\`${safe4(a.package)}\``).join(", ")}, each citing its advisory, so the fixed versions ship without waiting out the ${b.cooldownDays}-day cooldown. decant honors each only while OSV lists that version as fixed; none is exempt from the scan.`,
       ""
     );
   }
@@ -2974,7 +3233,10 @@ function prBody2(b) {
   else {
     out.push("Auto-merge is off; review and merge.");
     if (b.majors.length) {
-      out.push(`- **major upgrade: auto-merge disabled.** ${b.majors.map((p) => `\`${safe3(p.name)}\``).join(", ")} crosses a major (or 0.x minor) version line.`);
+      out.push(`- **major upgrade: auto-merge disabled.** ${b.majors.map((p) => `\`${safe4(p.name)}\``).join(", ")} crosses a major (or 0.x minor) version line.`);
+    }
+    if (b.skipped.length) {
+      out.push(`- **${SKIPPED_NOTE}.** ${b.skipped.map((x) => `\`${safe4(x.name)}:${safe4(x.tag)}\``).join(", ")}: the new digest is still inside the cooldown.`);
     }
     for (const s of b.approve) out.push(`- autoShip.${s} is \`approve\`.`);
   }
@@ -3062,7 +3324,7 @@ async function fixGo(ctx, p, dir, track) {
   const { deps, inputs } = ctx;
   await track(`${dir}/go.mod`);
   await track(`${dir}/go.sum`);
-  const here = p.copies.filter((c) => dirname(join3(ctx.wd, c.dep.file)) === dir).map((c) => c.target);
+  const here = p.copies.filter((c) => dirname(join4(ctx.wd, c.dep.file)) === dir).map((c) => c.target);
   const target2 = uniqSorted(here.length ? here : targetsOf(p), "go").at(-1);
   const base = inputs.decantUrl.replace(/\/+$/, "");
   const netrc = await ctx.tmpFile("netrc");
@@ -3102,7 +3364,7 @@ function unfixedBody(items) {
     "",
     "| Advisory | Severity | Package | Lockfile | Reason |",
     "|---|---|---|---|---|",
-    ...rows.map((i) => `| [${safe3(i.vuln.id)}](${advisoryUrl(i.vuln.id)}) | ${i.vuln.malicious ? "malicious" : i.vuln.severity} | \`${safe3(i.dep.name)}@${safe3(i.dep.version)}\` | ${safe3(i.dep.file)} | ${i.reason} |`)
+    ...rows.map((i) => `| [${safe4(i.vuln.id)}](${advisoryUrl(i.vuln.id)}) | ${i.vuln.malicious ? "malicious" : i.vuln.severity} | \`${safe4(i.dep.name)}@${safe4(i.dep.version)}\` | ${safe4(i.dep.file)} | ${i.reason} |`)
   ].join("\n");
 }
 function blockedBody(hits) {
@@ -3111,7 +3373,7 @@ function blockedBody(hits) {
     "",
     "| Package | Source | Reason | Lockfiles |",
     "|---|---|---|---|",
-    ...hits.map((h) => `| \`${safe3(h.package)}\` | ${safe3(h.source)} | ${h.reason.replace(/[|\n<>]/g, " ").slice(0, 200)} | ${h.files.map(safe3).join(", ")} |`)
+    ...hits.map((h) => `| \`${safe4(h.package)}\` | ${safe4(h.source)} | ${h.reason.replace(/[|\n<>]/g, " ").slice(0, 200)} | ${h.files.map(safe4).join(", ")} |`)
   ].join("\n");
 }
 async function pruneAllow(ctx, now) {
@@ -3126,7 +3388,7 @@ async function pruneAllow(ctx, now) {
     try {
       at = await publishTime(deps, e.package);
     } catch (err) {
-      warning(`prune: ${safe3(e.package)}: ${err.message}`);
+      warning(`prune: ${safe4(e.package)}: ${err.message}`);
     }
     if (!at) {
       unknown++;
@@ -3145,7 +3407,7 @@ async function pruneAllow(ctx, now) {
     "",
     "| package | reason | published |",
     "| --- | --- | --- |",
-    ...expired.map((x) => `| ${safe3(x.e.package)} | ${x.e.reason.replace(/[|\n<>]/g, " ").slice(0, 100)} | ${ymd2(x.at)} |`)
+    ...expired.map((x) => `| ${safe4(x.e.package)} | ${x.e.reason.replace(/[|\n<>]/g, " ").slice(0, 100)} | ${ymd2(x.at)} |`)
   ].join("\n");
   const title = "decant: prune allow entries";
   const open = await gh.findOpenPr(PRUNE_BRANCH);
@@ -3181,261 +3443,6 @@ __export(scan_exports, {
 });
 import { join as join5 } from "node:path";
 import { tmpdir as tmpdir2 } from "node:os";
-
-// action/src/docker-gate.ts
-import { join as join4 } from "node:path";
-import { tmpdir } from "node:os";
-
-// action/src/git.ts
-var SHA_RE = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
-async function fileAtCommit(deps, wd, sha, rel) {
-  const r = await deps.exec("git", ["show", `${sha}:./${rel}`], { cwd: wd });
-  if (r.code === 0) return r.stdout;
-  if (/does not exist in|exists on disk, but not in/.test(r.stderr)) return null;
-  throw new Error(
-    `git show ${sha.slice(0, 12)}:${rel} failed: ${r.stderr.trim().slice(0, 300)} (actions/checkout needs fetch-depth: 0)`
-  );
-}
-
-// action/src/docker-gate.ts
-var safe4 = (s) => s.replace(/[^A-Za-z0-9@._~/+:-]/g, "?");
-var safeLine = (s) => s.replace(/[^A-Za-z0-9@._~/+:= #=$-]/g, "?");
-var safeText = (s) => s.replace(/\s+/g, " ").replace(/[^A-Za-z0-9._~/+:,;=!?#%&*()'"{}$^@ -]/g, "?");
-var MAX_IMAGES = 200;
-var MAX_LISTED = 5;
-var fmtTime = (iso) => `${iso.slice(0, 16).replace("T", " ")} UTC`;
-function findingList(fs) {
-  const shown = fs.slice(0, MAX_LISTED).map((f) => `${safe4(f.id)} (${safe4(f.package)} ${safe4(f.version)}${f.fixed.length ? ` \u2192 ${safe4(f.fixed[0])}` : ""})`);
-  return `${shown.join(", ")}${fs.length > MAX_LISTED ? `, +${fs.length - MAX_LISTED} more` : ""}`;
-}
-function pinned(f, digest) {
-  const base = f.text.replace(/@sha256:[0-9a-f]*$/, "");
-  if (f.syntax) return `# syntax=${base}@${digest}`;
-  if (f.via === "copy") return `COPY --from=${base}@${digest}`;
-  if (f.via === "mount") return `RUN --mount=from=${base}@${digest}`;
-  return `FROM ${f.platform ? `--platform=${f.platform} ` : ""}${base}@${digest}`;
-}
-async function changedDockerfiles(deps, wd, baseSha) {
-  const tree = await findDockerfiles(wd, deps.fs);
-  const changed = [];
-  const unchanged = [];
-  for (const rel of tree.files) {
-    if (await fileAtCommit(deps, wd, baseSha, rel) !== await deps.fs.readFile(join4(wd, rel))) changed.push(rel);
-    else unchanged.push(rel);
-  }
-  return { changed, unchanged, symlinks: tree.symlinks };
-}
-async function dockerGate(o) {
-  const { deps, wd, baseSha, ref, client } = o;
-  const env = deps.env;
-  const rows = [];
-  const files = await changedDockerfiles(deps, wd, baseSha);
-  if (files.symlinks.length) return { rows, fatal: `symlinked Dockerfile or directory (${files.symlinks.map(safe4).join(", ")}); decant does not scan through symlinks` };
-  if (!files.changed.length) return { rows, fatal: null };
-  const atBase = /* @__PURE__ */ new Set();
-  const addBase = (text) => {
-    if (text === null) return;
-    for (const f of parseDockerfile(text).froms) if (f.kind === "image" && f.ref?.digest) atBase.add(`${f.ref.name}@${f.ref.digest}`);
-  };
-  for (const rel of files.unchanged) addBase(await deps.fs.readFile(join4(wd, rel)));
-  const baseDigests = /* @__PURE__ */ new Map();
-  for (const rel of files.changed) {
-    const text = await fileAtCommit(deps, wd, baseSha, rel);
-    addBase(text);
-    const m = /* @__PURE__ */ new Map();
-    for (const f of text === null ? [] : parseDockerfile(text).froms) {
-      if (f.kind === "image" && f.ref?.digest) m.set(f.ref.name, (m.get(f.ref.name) ?? /* @__PURE__ */ new Set()).add(f.ref.digest));
-    }
-    baseDigests.set(rel, m);
-  }
-  const headDigests = /* @__PURE__ */ new Map();
-  const oci = ociClient({ fetch: deps.fetch });
-  const candidates = /* @__PURE__ */ new Map();
-  for (const rel of files.changed) {
-    const parsed = parseDockerfile(await deps.fs.readFile(join4(wd, rel)));
-    headDigests.set(rel, new Set(parsed.froms.flatMap((f) => f.kind === "image" && f.ref?.digest ? [`${f.ref.name}@${f.ref.digest}`] : [])));
-    for (const e of parsed.errors) {
-      rows.push({ file: rel, line: Number(/^line (\d+)/.exec(e)?.[1] ?? 0), image: "\u2014", cooldown: "\u2014", grype: "\u2014", problems: ["cannot read this line (see log)"], notes: [] });
-      error(safeText(e.replace(/^line (\d+): /, `${rel}:$1: `)), join4(wd, rel));
-    }
-    for (const a of parsed.argLines ?? []) {
-      warning(`${safe4(rel)}:${a.line}: --mount value comes from ${a.args.map((x) => `ARG ${safe4(x)}`).join(", ")}; a --build-arg at build time bypasses this check`, join4(wd, rel));
-    }
-    for (const f of parsed.froms) {
-      if (f.args?.length) {
-        warning(
-          `${safe4(rel)}:${f.line}: value comes from ${f.args.map((a) => `ARG ${safe4(a)}`).join(", ")}; a --build-arg at build time bypasses this check`,
-          join4(wd, rel)
-        );
-      }
-      if (f.kind !== "image" || !f.ref) continue;
-      const r = f.ref;
-      if (r.digest) {
-        const k = `${r.name}@${r.digest}`;
-        if (atBase.has(k)) continue;
-        const c = candidates.get(k) ?? { name: r.name, digest: r.digest, platform: f.platform, uses: [] };
-        c.uses.push({ file: rel, line: f.line });
-        candidates.set(k, c);
-        continue;
-      }
-      const res = await oci.resolveTag(r.name, r.tag ?? "latest");
-      const fix = res.status === "ok" ? `pin it: \`${safeLine(pinned(f, res.digest))}\`` : res.status === "unsupported" ? `can't resolve: registry ${safe4(r.registry)} is not supported; pin the digest you build from` : res.status === "denied" ? "can't resolve: anonymous pull refused (private image?); pin the digest you build from" : `can't resolve the tag (${res.status === "not-found" ? "not found" : safeText(res.message)})`;
-      const what = f.syntax ? "syntax frontend image is not pinned by digest" : f.via ? `${f.via === "copy" ? "COPY --from" : "RUN --mount from"} image is not pinned by digest` : "not pinned by digest";
-      rows.push({ file: rel, line: f.line, image: safe4(f.text), cooldown: "\u2014", grype: "\u2014", problems: [`${what}; ${fix}`], notes: [] });
-      error(`${safe4(rel)}:${f.line}: ${safe4(f.text)} is ${what}; ${fix.replace(/`/g, "")}`, join4(wd, rel));
-    }
-  }
-  if (candidates.size > MAX_IMAGES) return { rows, fatal: `too many new image digests (${candidates.size}); split the change` };
-  if (!candidates.size) return { rows, fatal: null };
-  const list = [...candidates.values()];
-  const reply = await client.images(ref, list.map((c) => ({ name: c.name, digest: c.digest })));
-  const decisions = new Map(reply.images.map((d) => [`${d.name}@${d.digest}`, d]));
-  let installed = null;
-  const grype = () => installed ??= installGrype(deps.fetch, deps.exec, deps.fs, `${env.RUNNER_TEMP || tmpdir()}/decant-grype`, grypeArch(env.DECANT_GRYPE_PLATFORM || process.platform, env.DECANT_GRYPE_ARCH || process.arch)).then((g) => g.bin);
-  const grypeEnvs = grypeEnv(`${env.RUNNER_TEMP || tmpdir()}/decant-grype-db`);
-  const replacedScans = /* @__PURE__ */ new Map();
-  const scanReplaced = (name, digest, platform) => {
-    const k = `${name}@${digest}`;
-    let s = replacedScans.get(k);
-    if (!s) {
-      s = grype().then((bin) => scanImage(deps.exec, bin, name, digest, grypeEnvs, platform)).catch((e) => {
-        warning(`${safe4(k)}: replaced digest not scanned: ${safeText(e.message).slice(0, 200)}`);
-        return null;
-      });
-      replacedScans.set(k, s);
-    }
-    return s;
-  };
-  const replaced = (c) => {
-    const out = /* @__PURE__ */ new Set();
-    for (const u of c.uses) {
-      for (const dg of baseDigests.get(u.file)?.get(c.name) ?? []) {
-        if (dg !== c.digest && !headDigests.get(u.file)?.has(`${c.name}@${dg}`)) out.add(dg);
-      }
-    }
-    return [...out];
-  };
-  const securityFix = async (c, after) => {
-    const olds = replaced(c);
-    if (!olds.length) return null;
-    const afterIds = new Set(after.findings.map((f) => f.id));
-    const removed = /* @__PURE__ */ new Set();
-    for (const dg of olds) {
-      const before = await scanReplaced(c.name, dg, c.platform);
-      if (before === null) return null;
-      const fixes = before.failing.filter((f) => !afterIds.has(f.id));
-      if (!fixes.length) return null;
-      const had = new Set(before.findings.map((f) => `${f.id}\0${f.package}`));
-      if (after.findings.some((f) => isSerious(f) && !had.has(`${f.id}\0${f.package}`))) return null;
-      for (const f of fixes) removed.add(f.id);
-    }
-    return [...removed];
-  };
-  for (const c of list) {
-    const id = formatPackageId({ eco: "docker", name: c.name, version: c.digest });
-    const use = c.uses[0];
-    const row = { file: use.file, line: use.line, image: safe4(`${c.name}@${c.digest}`), cooldown: "\u2014", grype: "\u2014", problems: [], notes: [] };
-    rows.push(row);
-    if (c.uses.length > 1) row.notes.push(`also ${c.uses.slice(1).map((u) => `${safe4(u.file)}:${u.line}`).join(", ")}`);
-    const d = decisions.get(`${c.name}@${c.digest}`);
-    if (!d) {
-      row.problems.push("decant returned no decision");
-      continue;
-    }
-    if (d.decision === "blocked") {
-      row.cooldown = "blocked";
-      row.problems.push(`blocked by decant (${d.blocks.map((b) => `${safe4(b.source)}: ${b.reason.replace(/[|\n<>`]/g, " ").slice(0, 100)}`).join("; ")})`);
-      continue;
-    }
-    if (d.decision === "allow") row.cooldown = d.allowed ? "allowed by policy" : `cleared (first seen ${fmtTime(d.firstSeen)})`;
-    else if (d.clock === "unverified") {
-      row.cooldown = "not verified";
-      row.problems.push(`decant could not verify this digest in the registry (${safeText(d.note ?? "unknown")}); it stays in cooldown until it can`);
-    }
-    const cooling = d.decision === "cooldown" && d.clock !== "unverified";
-    const cooldownProblem = () => `waiting for cooldown until ${fmtTime(d.eligibleAt)} (first seen by decant ${fmtTime(d.firstSeen)}${d.clock === "project" ? ", this project only" : ""})`;
-    if (cooling) row.cooldown = `until ${fmtTime(d.eligibleAt)}`;
-    const cached = await client.getVerdicts(id);
-    if (cached.some((v) => v.result === "malicious")) row.problems.push(`malicious (${cached.filter((v) => v.result === "malicious").map((v) => safe4(v.scanner)).join(", ")})`);
-    const registry = c.name.slice(0, c.name.indexOf("/"));
-    if (!isKnownRegistry(registry)) {
-      if (cooling) row.problems.push(cooldownProblem());
-      row.grype = "not scanned";
-      if (d.allowed) row.notes.push(`registry ${safe4(registry)} is not scannable; accepted by an allow entry`);
-      else row.problems.push(`not scannable: decant scans Docker Hub and ghcr.io images only; add an allow entry for ${safe4(id)} to accept it`);
-      continue;
-    }
-    try {
-      let res;
-      try {
-        res = await scanImage(deps.exec, await grype(), c.name, c.digest, grypeEnvs, c.platform);
-      } catch (e) {
-        if (cooling) row.problems.push(cooldownProblem());
-        throw e;
-      }
-      if (cooling) {
-        const fix = await securityFix(c, res).catch(() => null);
-        if (fix) {
-          const more = fix.length > MAX_LISTED ? `, +${fix.length - MAX_LISTED} more` : "";
-          row.cooldown = "skipped (security fix)";
-          row.notes.push(`cooldown skipped: security fix (removes ${fix.slice(0, MAX_LISTED).map(safe4).join(", ")}${more})`);
-        } else row.problems.push(cooldownProblem());
-      }
-      const v = grypeVerdict(res);
-      await client.putVerdict({ package: id, scanner: "grype", scannerVersion: GRYPE_VERSION, result: v.result, details: v.details });
-      row.grype = res.failing.length ? `${res.failing.length} fixable High/Critical` : res.unfixed.length ? `${res.unfixed.length} High/Critical, no fix` : "clean";
-      if (res.failing.length) {
-        if (d.allowed && o.acceptVulns?.has(id)) {
-          row.notes.push(`vulnerabilities accepted by policy: ${findingList(res.failing)}`);
-          warning(`${row.image}: ${res.failing.length} fixable High/Critical finding(s) accepted by an allow entry`);
-        } else row.problems.push(`vulnerable: ${findingList(res.failing)}`);
-      }
-      if (res.unfixed.length) {
-        row.notes.push(`no fix yet: ${findingList(res.unfixed)}`);
-        warning(`${row.image}: ${res.unfixed.length} High/Critical finding(s) with no fix yet`);
-      }
-    } catch (e) {
-      row.grype = "scan error";
-      row.problems.push("scan error (see log)");
-      error(`${row.image}: ${safeText(e.message).slice(0, 300)}`);
-    }
-  }
-  return { rows, fatal: null };
-}
-function renderImages(rows, limit = Infinity) {
-  if (!rows.length) return [];
-  const out = ["", "### Base images", "", "| Image | Dockerfile | Cooldown | Grype | Status |", "|---|---|---|---|---|"];
-  let size2 = out.join("\n").length;
-  for (const [i, r] of rows.entries()) {
-    const status = r.problems.length ? `\u274C ${r.problems.join("; ")}` : `\u2705 ${r.notes.length ? r.notes.join("; ") : "ok"}`;
-    const line2 = `| ${r.image === "\u2014" ? "\u2014" : `\`${r.image}\``} | ${safe4(r.file)}:${r.line} | ${r.cooldown} | ${r.grype} | ${status.replace(/\|/g, "\\|")} |`;
-    if (size2 + line2.length + 1 > limit) {
-      out.push(`
-\u2026 and ${rows.length - i} more image row(s) (see the job summary).`);
-      break;
-    }
-    out.push(line2);
-    size2 += line2.length + 1;
-  }
-  return out;
-}
-var OTHER_IMAGE_FILES = /^(?:(?:docker-)?compose(?:\.[\w-]+)?\.ya?ml|fly\.toml)$/;
-async function otherImageFiles(deps, wd) {
-  const out = [];
-  const base = wd.replace(/\/+$/, "");
-  const skip = /* @__PURE__ */ new Set(["node_modules", ".git", "vendor", "testdata"]);
-  async function walk(rel) {
-    for (const e of await deps.fs.readdir(rel ? `${base}/${rel}` : base)) {
-      const r = rel ? `${rel}/${e.name}` : e.name;
-      if (e.isSymlink) continue;
-      if (e.isDir) {
-        if (!skip.has(e.name)) await walk(r);
-      } else if (OTHER_IMAGE_FILES.test(e.name)) out.push(r);
-    }
-  }
-  await walk("");
-  return out.sort();
-}
 
 // action/src/event.ts
 async function readPayload(deps) {

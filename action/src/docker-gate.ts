@@ -48,6 +48,9 @@ function pinned(f: FromLine, digest: string): string {
   return `FROM ${f.platform ? `--platform=${f.platform} ` : ''}${base}@${digest}`;
 }
 
+/** Docker Official Images: the only repositories whose security fixes may skip the cooldown. */
+export const isOfficialImage = (name: string) => name.startsWith('docker.io/library/');
+
 export type GateOpts = {
   deps: ActionDeps;
   wd: string;
@@ -232,7 +235,9 @@ export async function dockerGate(o: GateOpts): Promise<{ rows: ImageRow[]; fatal
       row.problems.push(`decant could not verify this digest in the registry (${safeText(d.note ?? 'unknown')}); it stays in cooldown until it can`);
     }
     // In cooldown (a verified clock): decided after the Grype scan, which may show it is a security fix.
+    // Only Docker Official Images can skip it that way; any other repository keeps the full cooldown.
     const cooling = d.decision === 'cooldown' && d.clock !== 'unverified';
+    const mayFix = cooling && isOfficialImage(c.name);
     const cooldownProblem = () =>
       `waiting for cooldown until ${fmtTime(d.eligibleAt!)} (first seen by decant ${fmtTime(d.firstSeen!)}${d.clock === 'project' ? ', this project only' : ''})`;
     if (cooling) row.cooldown = `until ${fmtTime(d.eligibleAt!)}`;
@@ -257,7 +262,7 @@ export async function dockerGate(o: GateOpts): Promise<{ rows: ImageRow[]; fatal
         throw e;
       }
       if (cooling) {
-        const fix = await securityFix(c, res).catch(() => null);
+        const fix = mayFix ? await securityFix(c, res).catch(() => null) : null;
         if (fix) {
           const more = fix.length > MAX_LISTED ? `, +${fix.length - MAX_LISTED} more` : '';
           row.cooldown = 'skipped (security fix)';

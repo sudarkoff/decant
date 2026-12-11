@@ -25,8 +25,9 @@ Advisory data must come from OSV, the same source the cron and `verifyAdvisoryFi
 - Log one line per exemption granted (project, package@version, rule, advisory).
 
 ### Action, Docker images (the PR gate and the daily audit). Images are not served through decant, so only the gate enforces.
+- **Docker Official Images only.** The image exemption applies only to repositories under `docker.io/library/`. Any other image (other Docker Hub namespaces, ghcr.io, …) keeps the full cooldown, whatever it fixes.
 - **PR gate** (`action/src/docker-gate.ts`): a candidate digest in cooldown skips it when it **replaces** a digest of the same image repository in the base version of the same Dockerfile, it removes at least one fixable High/Critical Grype finding that the replaced digest has, and it introduces no High/Critical finding the replaced digest lacks. Tags may differ (golang 1.26.11 → 1.26.12 qualifies). Scan the replaced digest with Grype too. Report it as `cooldown skipped: security fix (removes CVE-…)`.
-- **Audit** (`action/src/audit-images.ts`): the same comparison already runs (fixes/introduced). Let a candidate that is still in cooldown through when that comparison qualifies, instead of "newer digest waiting".
+- **Audit** (`action/src/audit-images.ts`): the same comparison already runs (fixes/introduced). Let a candidate that is still in cooldown through when that comparison qualifies, instead of "newer digest waiting". A bump that skipped the cooldown never auto-merges: the security PR turns auto-merge off (as for a major upgrade), and the PR body and summary say "cooldown skipped as a security fix; needs a person to merge" next to that bump.
 
 ## Not in scope
 - npm transitive requirements (semver ranges, usually satisfied by versions already installed).

@@ -843,6 +843,19 @@ describe('scan: base images', () => {
       expect(h.puts.map((x) => (x as { package: string }).package)).not.toContain(`docker:docker.io/library/golang@${DG2}`);
     });
 
+    it('only Docker Official Images (docker.io/library/) qualify: a ghcr.io or Hub user image that would qualify still waits', async () => {
+      for (const repo of ['ghcr.io/acme/x', 'docker.io/acme/x']) {
+        const h = docker(`FROM ${repo}@${DG}\n`, `FROM ${repo}@${DG2}\n`, {
+          decisions: { [`${repo}@${DG}`]: cooling },
+          grypeOut: { [`${repo}@${DG2}`]: { matches: [openssl] }, [`${repo}@${DG}`]: { matches: [] } },
+        });
+        expect(await h.run()).toBe(1);
+        expect(h.summary()).toContain('waiting for cooldown until 2026-11-25 00:00 UTC');
+        expect(h.summary()).not.toContain('cooldown skipped');
+        vi.restoreAllMocks();
+      }
+    });
+
     it('a replacement that adds a High/Critical finding the old digest lacked still waits', async () => {
       const h = docker(`FROM node@${DG}\n`, `FROM node@${DG2}\n`, {
         decisions: { [`${NODE}@${DG}`]: cooling },

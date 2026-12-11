@@ -3,7 +3,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { formatPackageId, parsePackageId } from '../../../src/ids';
 import { parsePolicy, SEVERITIES, type AllowEntry, type Policy, type Severity } from '../../../src/policy/schema';
 import { compareVersions, parseVersion } from '../../../src/semver';
-import { auditImages, type ImageAudit, type ImageBump } from '../audit-images';
+import { auditImages, SKIPPED_NOTE, type ImageAudit, type ImageBump } from '../audit-images';
 import { defaultHeadCheckout } from '../checkout';
 import { decant, type DecantClient } from '../decant-client';
 import type { ActionDeps } from '../deps';
@@ -683,9 +683,11 @@ async function publish(
   // Crossing a major (or 0.x minor) line may break callers: never merge that unattended.
   const majors = fixed.filter((p) => p.copies.some((c) => line(c.dep.version, p.eco) !== line(c.target, p.eco)));
   const approve = SEVERITIES.filter((s) => sevs.includes(s) && ctx.policy.autoShip[s] !== 'auto');
-  const auto = !majors.length && !approve.length;
+  // An image bump that skipped the cooldown as a security fix always needs a person to merge.
+  const skipped = bumps.filter((b) => b.cooldownSkipped);
+  const auto = !majors.length && !approve.length && !skipped.length;
   const left = outcomes.filter((o) => o.result !== 'fixed' && o.result !== 'declined');
-  const body = prBody({ fixed, added, left, unfixed, auto, majors, approve, cooldownDays: ctx.policy.cooldownDays, paths: files.map((f) => f.path), hash, bumps });
+  const body = prBody({ fixed, added, left, unfixed, auto, majors, skipped, approve, cooldownDays: ctx.policy.cooldownDays, paths: files.map((f) => f.path), hash, bumps });
   const labels = ['decant:security', `decant:${sev}`];
 
   let pr: { number: number; nodeId: string; url: string };
@@ -735,7 +737,7 @@ async function publish(
       warning(`${pr.url}: could not enable auto-merge: ${(e as Error).message}`);
       what += ' (auto-merge unavailable)';
     }
-  } else if (!auto) what += majors.length ? ' (major upgrade: auto-merge disabled)' : ' (needs approval)';
+  } else if (!auto) what += majors.length ? ' (major upgrade: auto-merge disabled)' : skipped.length ? ` (${SKIPPED_NOTE})` : ' (needs approval)';
   notice(`${title}: ${pr.url}`);
   return what;
 }
@@ -747,6 +749,7 @@ function prBody(b: {
   unfixed: { vuln: Vuln; dep: Dep }[];
   auto: boolean;
   majors: Pkg[];
+  skipped: ImageBump[];
   approve: Severity[];
   cooldownDays: number;
   paths: string[];
@@ -772,13 +775,13 @@ function prBody(b: {
   if (b.bumps.length) {
     const short = (d: string) => d.slice(0, 'sha256:'.length + 12);
     out.push(
-      `Base image digest bumps: ${plural(b.bumps.length, 'image', 'images')} moved to the digest its tag points at now. Each new digest has cleared the ${b.cooldownDays}-day cooldown (counted from when decant first verified it) and removes the High/Critical findings listed.`,
+      `Base image digest bumps: ${plural(b.bumps.length, 'image', 'images')} moved to the digest its tag points at now. Each new digest ${b.skipped.length ? `has cleared the ${b.cooldownDays}-day cooldown (counted from when decant first verified it) or is marked as a security fix that skipped it,` : `has cleared the ${b.cooldownDays}-day cooldown (counted from when decant first verified it)`} and removes the High/Critical findings listed.`,
       '',
       '| Image | From → To | Fixes | Severity |',
       '|---|---|---|---|',
       ...b.bumps.map(
         (x) =>
-          `| \`${safe(x.name)}:${safe(x.tag)}\` | ${short(x.from)} → ${short(x.to)} | ${x.fixes.slice(0, 10).map((f) => idLink(f.id)).join(', ')}${x.fixes.length > 10 ? ', …' : ''} | ${x.severity} |`,
+          `| \`${safe(x.name)}:${safe(x.tag)}\` | ${short(x.from)} → ${short(x.to)} | ${x.fixes.slice(0, 10).map((f) => idLink(f.id)).join(', ')}${x.fixes.length > 10 ? ', …' : ''} | ${x.severity}${x.cooldownSkipped ? ` (${SKIPPED_NOTE})` : ''} |`,
       ),
       '',
     );
@@ -812,6 +815,9 @@ function prBody(b: {
     out.push('Auto-merge is off; review and merge.');
     if (b.majors.length) {
       out.push(`- **major upgrade: auto-merge disabled.** ${b.majors.map((p) => `\`${safe(p.name)}\``).join(', ')} crosses a major (or 0.x minor) version line.`);
+    }
+    if (b.skipped.length) {
+      out.push(`- **${SKIPPED_NOTE}.** ${b.skipped.map((x) => `\`${safe(x.name)}:${safe(x.tag)}\``).join(', ')}: the new digest is still inside the cooldown.`);
     }
     for (const s of b.approve) out.push(`- autoShip.${s} is \`approve\`.`);
   }
