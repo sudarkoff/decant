@@ -1,11 +1,13 @@
 import { TtlCache } from '../cache';
 import type { Ecosystem } from '../types';
+import { clearExemptionLog, type Exemption } from './exempt';
 
 /*
  * Per-isolate caches of decision inputs (see decider.ts for how they are read).
  *
  * - cooldowns: per project+ref, POLICY_TTL_MS.
- * - allows:    per project+ref+package, POLICY_TTL_MS.
+ * - allows:    per project+ref+package, POLICY_TTL_MS: the allowed versions, and the versions exempt from the
+ *              cooldown as security fixes (exempt.ts, from stored vulns rows).
  * - denied:    per package (global blocks ∪ publish-time conflicts), POLICY_TTL_MS.
  * - facts:     per version (publish time, stored_at: write-once), FACTS_TTL_MS.
  * - pins:      per package, the pinned rows seen so far (publish time is write-once), FACTS_TTL_MS.
@@ -28,7 +30,12 @@ export interface VersionState {
 export type VersionRow = { version: string; publish_time: string; conflict: number };
 
 export const cooldowns = new TtlCache<number>(1_000);
-export const allows = new TtlCache<Set<string>>(10_000);
+export interface PolicyView {
+  allowed: Set<string>;
+  exempt: Map<string, Exemption>;
+}
+
+export const allows = new TtlCache<PolicyView>(10_000);
 export const denied = new TtlCache<Set<string>>(10_000);
 export const facts = new TtlCache<VersionState>(10_000);
 export const pins = new TtlCache<Map<string, VersionRow>>(200);
@@ -42,6 +49,7 @@ export function clearDecisionCaches(): void {
   denied.clear();
   facts.clear();
   pins.clear();
+  clearExemptionLog();
 }
 
 /** Drops a package's cached deny set, after this isolate blocked one of its versions. */
