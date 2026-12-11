@@ -822,6 +822,68 @@ describe('scan: base images', () => {
     expect(h.summary()).toContain('decant could not verify this digest in the registry (registry does not have this digest)');
   });
 
+  describe('security fixes skip the cooldown', () => {
+    const DG3 = `sha256:${'3'.repeat(64)}`;
+    const cooling = { decision: 'cooldown', firstSeen: '2026-11-18T00:00:00.000Z', eligibleAt: '2026-11-25T00:00:00.000Z' };
+    const openssl = vuln('CVE-2026-1', 'Critical', 'openssl', ['3.0.15']);
+
+    it('a same-repo replacement that removes a fixable finding and adds none skips cooldown (tags may differ)', async () => {
+      const h = docker(`FROM golang:1.26.12@${DG}\n`, `FROM golang:1.26.11@${DG2}\n`, {
+        decisions: { [`docker.io/library/golang@${DG}`]: cooling },
+        grypeOut: {
+          [`docker.io/library/golang@${DG2}`]: { matches: [openssl, vuln('CVE-2026-9', 'Low', 'zlib', [])] },
+          [`docker.io/library/golang@${DG}`]: { matches: [vuln('CVE-2026-9', 'Low', 'zlib', [])] },
+        },
+      });
+      expect(await h.run()).toBe(0);
+      expect(h.summary()).toContain('| skipped (security fix) | clean | ✅ cooldown skipped: security fix (removes CVE-2026-1) |');
+      // Both the candidate and the digest it replaces were scanned; only the candidate's verdict is stored.
+      const scanned = h.exec.calls.filter((c) => c.cmd === '/rt/decant-grype/grype').map((c) => c.args[0]);
+      expect(scanned).toEqual([`registry:docker.io/library/golang@${DG}`, `registry:docker.io/library/golang@${DG2}`]);
+      expect(h.puts.map((x) => (x as { package: string }).package)).not.toContain(`docker:docker.io/library/golang@${DG2}`);
+    });
+
+    it('a replacement that adds a High/Critical finding the old digest lacked still waits', async () => {
+      const h = docker(`FROM node@${DG}\n`, `FROM node@${DG2}\n`, {
+        decisions: { [`${NODE}@${DG}`]: cooling },
+        grypeOut: {
+          [`${NODE}@${DG2}`]: { matches: [openssl] },
+          [`${NODE}@${DG}`]: { matches: [vuln('CVE-2026-5', 'High', 'curl', [])] },
+        },
+      });
+      expect(await h.run()).toBe(1);
+      expect(h.summary()).toContain('waiting for cooldown until 2026-11-25 00:00 UTC');
+      expect(h.summary()).not.toContain('cooldown skipped');
+    });
+
+    it('no replaced digest (a new image, a different repository, or the old digest still in use) still waits', async () => {
+      const grypeOut = { [`${NODE}@${DG2}`]: { matches: [openssl] }, [`${NODE}@${DG}`]: { matches: [] } };
+      for (const [head, base] of [
+        [`FROM node@${DG}\n`, 'FROM scratch\n'],
+        [`FROM node@${DG}\n`, `FROM python@${DG2}\n`],
+        [`FROM node@${DG} AS a\nFROM node@${DG2}\n`, `FROM node@${DG2}\n`],
+        [`FROM node@${DG}\n`, undefined],
+      ] as const) {
+        const h = docker(head, base, { decisions: { [`${NODE}@${DG}`]: cooling }, grypeOut });
+        expect(await h.run()).toBe(1);
+        expect(h.summary()).toContain('waiting for cooldown until');
+        vi.restoreAllMocks();
+      }
+    });
+
+    it('a replacement that fixes nothing, or whose replaced digest cannot be scanned, still waits', async () => {
+      for (const old of [{ matches: [vuln('CVE-2026-2', 'High', 'zlib', [])] }, { code: 1, stderr: 'boom' }]) {
+        const h = docker(`FROM node@${DG}\n`, `FROM node@${DG3}\n`, {
+          decisions: { [`${NODE}@${DG}`]: cooling },
+          grypeOut: { [`${NODE}@${DG3}`]: old, [`${NODE}@${DG}`]: { matches: [] } },
+        });
+        expect(await h.run()).toBe(1);
+        expect(h.summary()).toContain('waiting for cooldown until');
+        vi.restoreAllMocks();
+      }
+    });
+  });
+
   it('High/Critical with a fix fails; without a fix it is reported and passes', async () => {
     const h = docker(`FROM node@${DG}\nFROM node:20@${DG2}\n`, undefined, {
       grypeOut: {

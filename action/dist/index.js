@@ -1911,15 +1911,18 @@ async function auditImages(deps, client, wd, repoPath) {
   for (const { g, to } of candidates) {
     const label = `\`${safe2(g.name)}:${safe2(g.tag)}\` ${short(g.digest)} \u2192 ${short(to)}`;
     const d = decision.get(`${g.name}@${to}`);
-    if (!d || d.decision !== "allow") {
-      const why = !d ? "no decision" : d.decision === "blocked" ? "blocked" : d.eligibleAt ? `cooldown until ${d.eligibleAt.slice(0, 10)}` : "not verified yet";
-      lines.push(`- ${label}: newer digest waiting (${why})`);
+    const why = !d ? "no decision" : d.decision === "blocked" ? "blocked" : d.eligibleAt ? `cooldown until ${d.eligibleAt.slice(0, 10)}` : "not verified yet";
+    const waiting = () => lines.push(`- ${label}: newer digest waiting (${why})`);
+    const cooling = d?.decision === "cooldown" && d.clock !== "unverified" && d.eligibleAt !== null;
+    if (!d || d.decision !== "allow" && !cooling) {
+      waiting();
       continue;
     }
     const before = await findings(g.name, g.digest, g.platform);
     const after = await findings(g.name, to, g.platform);
     if (before === null || after === null) {
-      lines.push(`- ${label}: scan error; not bumped`);
+      if (cooling) waiting();
+      else lines.push(`- ${label}: scan error; not bumped`);
       continue;
     }
     const fkey = (f) => `${f.id}\0${f.package}`;
@@ -1927,11 +1930,15 @@ async function auditImages(deps, client, wd, repoPath) {
     const afterIds = new Set(after.map((f) => f.id));
     const fixes = [...new Map(before.filter((f) => isSerious(f) && !afterIds.has(f.id)).map((f) => [f.id, f])).values()];
     const introduced = [...new Map(after.filter((f) => !beforeIds.has(fkey(f))).map((f) => [fkey(f), f])).values()];
+    const worse = introduced.filter(isSerious);
+    if (cooling && (!fixes.some((f) => f.fixed.length > 0) || worse.length)) {
+      waiting();
+      continue;
+    }
     if (!fixes.length) {
       lines.push(`- ${label}: fixes no High/Critical finding; not bumped`);
       continue;
     }
-    const worse = introduced.filter(isSerious);
     if (worse.length) {
       lines.push(`- ${label}: would introduce ${worse.map((f) => `${safe2(f.id)} (${f.severity})`).join(", ")}; not bumped`);
       continue;
@@ -1956,7 +1963,7 @@ async function auditImages(deps, client, wd, repoPath) {
     for (const [rel, t] of pending) edited.set(rel, t);
     const severity = SEV_ORDER.find((s) => fixes.some((f) => f.severity === s)) ?? "high";
     bumps.push({ name: g.name, tag: g.tag, from: g.digest, to, fixes, introduced, severity, files: [...new Set(g.uses.map((u) => repoPath(join2(wd, u.rel))))] });
-    lines.push(`- ${label}: bump fixes ${fixes.map((f) => safe2(f.id)).join(", ")}`);
+    lines.push(`- ${label}: bump fixes ${fixes.map((f) => safe2(f.id)).join(", ")}${cooling ? ` (cooldown skipped: security fix; ${why})` : ""}`);
   }
   const files = [...edited].map(([rel, contents]) => ({ path: repoPath(join2(wd, rel)), contents }));
   return { bumps, files, lines };
@@ -3231,11 +3238,22 @@ async function dockerGate(o) {
     for (const f of parseDockerfile(text).froms) if (f.kind === "image" && f.ref?.digest) atBase.add(`${f.ref.name}@${f.ref.digest}`);
   };
   for (const rel of files.unchanged) addBase(await deps.fs.readFile(join4(wd, rel)));
-  for (const rel of files.changed) addBase(await fileAtCommit(deps, wd, baseSha, rel));
+  const baseDigests = /* @__PURE__ */ new Map();
+  for (const rel of files.changed) {
+    const text = await fileAtCommit(deps, wd, baseSha, rel);
+    addBase(text);
+    const m = /* @__PURE__ */ new Map();
+    for (const f of text === null ? [] : parseDockerfile(text).froms) {
+      if (f.kind === "image" && f.ref?.digest) m.set(f.ref.name, (m.get(f.ref.name) ?? /* @__PURE__ */ new Set()).add(f.ref.digest));
+    }
+    baseDigests.set(rel, m);
+  }
+  const headDigests = /* @__PURE__ */ new Map();
   const oci = ociClient({ fetch: deps.fetch });
   const candidates = /* @__PURE__ */ new Map();
   for (const rel of files.changed) {
     const parsed = parseDockerfile(await deps.fs.readFile(join4(wd, rel)));
+    headDigests.set(rel, new Set(parsed.froms.flatMap((f) => f.kind === "image" && f.ref?.digest ? [`${f.ref.name}@${f.ref.digest}`] : [])));
     for (const e of parsed.errors) {
       rows.push({ file: rel, line: Number(/^line (\d+)/.exec(e)?.[1] ?? 0), image: "\u2014", cooldown: "\u2014", grype: "\u2014", problems: ["cannot read this line (see log)"], notes: [] });
       error(safeText(e.replace(/^line (\d+): /, `${rel}:$1: `)), join4(wd, rel));
@@ -3275,6 +3293,44 @@ async function dockerGate(o) {
   let installed = null;
   const grype = () => installed ??= installGrype(deps.fetch, deps.exec, deps.fs, `${env.RUNNER_TEMP || tmpdir()}/decant-grype`, grypeArch(env.DECANT_GRYPE_PLATFORM || process.platform, env.DECANT_GRYPE_ARCH || process.arch)).then((g) => g.bin);
   const grypeEnvs = grypeEnv(`${env.RUNNER_TEMP || tmpdir()}/decant-grype-db`);
+  const replacedScans = /* @__PURE__ */ new Map();
+  const scanReplaced = (name, digest, platform) => {
+    const k = `${name}@${digest}`;
+    let s = replacedScans.get(k);
+    if (!s) {
+      s = grype().then((bin) => scanImage(deps.exec, bin, name, digest, grypeEnvs, platform)).catch((e) => {
+        warning(`${safe4(k)}: replaced digest not scanned: ${safeText(e.message).slice(0, 200)}`);
+        return null;
+      });
+      replacedScans.set(k, s);
+    }
+    return s;
+  };
+  const replaced = (c) => {
+    const out = /* @__PURE__ */ new Set();
+    for (const u of c.uses) {
+      for (const dg of baseDigests.get(u.file)?.get(c.name) ?? []) {
+        if (dg !== c.digest && !headDigests.get(u.file)?.has(`${c.name}@${dg}`)) out.add(dg);
+      }
+    }
+    return [...out];
+  };
+  const securityFix = async (c, after) => {
+    const olds = replaced(c);
+    if (!olds.length) return null;
+    const afterIds = new Set(after.findings.map((f) => f.id));
+    const removed = /* @__PURE__ */ new Set();
+    for (const dg of olds) {
+      const before = await scanReplaced(c.name, dg, c.platform);
+      if (before === null) return null;
+      const fixes = before.failing.filter((f) => !afterIds.has(f.id));
+      if (!fixes.length) return null;
+      const had = new Set(before.findings.map((f) => `${f.id}\0${f.package}`));
+      if (after.findings.some((f) => isSerious(f) && !had.has(`${f.id}\0${f.package}`))) return null;
+      for (const f of fixes) removed.add(f.id);
+    }
+    return [...removed];
+  };
   for (const c of list) {
     const id = formatPackageId({ eco: "docker", name: c.name, version: c.digest });
     const use = c.uses[0];
@@ -3295,21 +3351,36 @@ async function dockerGate(o) {
     else if (d.clock === "unverified") {
       row.cooldown = "not verified";
       row.problems.push(`decant could not verify this digest in the registry (${safeText(d.note ?? "unknown")}); it stays in cooldown until it can`);
-    } else {
-      row.cooldown = `until ${fmtTime(d.eligibleAt)}`;
-      row.problems.push(`waiting for cooldown until ${fmtTime(d.eligibleAt)} (first seen by decant ${fmtTime(d.firstSeen)}${d.clock === "project" ? ", this project only" : ""})`);
     }
+    const cooling = d.decision === "cooldown" && d.clock !== "unverified";
+    const cooldownProblem = () => `waiting for cooldown until ${fmtTime(d.eligibleAt)} (first seen by decant ${fmtTime(d.firstSeen)}${d.clock === "project" ? ", this project only" : ""})`;
+    if (cooling) row.cooldown = `until ${fmtTime(d.eligibleAt)}`;
     const cached = await client.getVerdicts(id);
     if (cached.some((v) => v.result === "malicious")) row.problems.push(`malicious (${cached.filter((v) => v.result === "malicious").map((v) => safe4(v.scanner)).join(", ")})`);
     const registry = c.name.slice(0, c.name.indexOf("/"));
     if (!isKnownRegistry(registry)) {
+      if (cooling) row.problems.push(cooldownProblem());
       row.grype = "not scanned";
       if (d.allowed) row.notes.push(`registry ${safe4(registry)} is not scannable; accepted by an allow entry`);
       else row.problems.push(`not scannable: decant scans Docker Hub and ghcr.io images only; add an allow entry for ${safe4(id)} to accept it`);
       continue;
     }
     try {
-      const res = await scanImage(deps.exec, await grype(), c.name, c.digest, grypeEnvs, c.platform);
+      let res;
+      try {
+        res = await scanImage(deps.exec, await grype(), c.name, c.digest, grypeEnvs, c.platform);
+      } catch (e) {
+        if (cooling) row.problems.push(cooldownProblem());
+        throw e;
+      }
+      if (cooling) {
+        const fix = await securityFix(c, res).catch(() => null);
+        if (fix) {
+          const more = fix.length > MAX_LISTED ? `, +${fix.length - MAX_LISTED} more` : "";
+          row.cooldown = "skipped (security fix)";
+          row.notes.push(`cooldown skipped: security fix (removes ${fix.slice(0, MAX_LISTED).map(safe4).join(", ")}${more})`);
+        } else row.problems.push(cooldownProblem());
+      }
       const v = grypeVerdict(res);
       await client.putVerdict({ package: id, scanner: "grype", scannerVersion: GRYPE_VERSION, result: v.result, details: v.details });
       row.grype = res.failing.length ? `${res.failing.length} fixable High/Critical` : res.unfixed.length ? `${res.unfixed.length} High/Critical, no fix` : "clean";

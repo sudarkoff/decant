@@ -7,7 +7,7 @@ import type { ActionDeps } from './deps';
 import { findDockerfiles, parseDockerfile, type FromLine } from './dockerfile';
 import { fileAtCommit } from './git';
 import { error, warning } from './gh-io';
-import { GRYPE_VERSION, grypeArch, grypeEnv, grypeVerdict, installGrype, scanImage, type GrypeFinding } from './grype';
+import { GRYPE_VERSION, grypeArch, grypeEnv, grypeVerdict, installGrype, isSerious, scanImage, type GrypeFinding, type GrypeResult } from './grype';
 
 /** Registry- and image-derived text: the same allowlist the scan report uses for package names. */
 export const safe = (s: string) => s.replace(/[^A-Za-z0-9@._~/+:-]/g, '?');
@@ -91,12 +91,24 @@ export async function dockerGate(o: GateOpts): Promise<{ rows: ImageRow[]; fatal
     for (const f of parseDockerfile(text).froms) if (f.kind === 'image' && f.ref?.digest) atBase.add(`${f.ref.name}@${f.ref.digest}`);
   };
   for (const rel of files.unchanged) addBase(await deps.fs.readFile(join(wd, rel)));
-  for (const rel of files.changed) addBase(await fileAtCommit(deps, wd, baseSha, rel));
+  // Per changed Dockerfile: the digests each image repository had at base, for the security-fix exemption.
+  const baseDigests = new Map<string, Map<string, Set<string>>>();
+  for (const rel of files.changed) {
+    const text = await fileAtCommit(deps, wd, baseSha, rel);
+    addBase(text);
+    const m = new Map<string, Set<string>>();
+    for (const f of text === null ? [] : parseDockerfile(text).froms) {
+      if (f.kind === 'image' && f.ref?.digest) m.set(f.ref.name, (m.get(f.ref.name) ?? new Set()).add(f.ref.digest));
+    }
+    baseDigests.set(rel, m);
+  }
+  const headDigests = new Map<string, Set<string>>();
 
   const oci = ociClient({ fetch: deps.fetch });
   const candidates = new Map<string, Candidate>();
   for (const rel of files.changed) {
     const parsed = parseDockerfile(await deps.fs.readFile(join(wd, rel)));
+    headDigests.set(rel, new Set(parsed.froms.flatMap((f) => (f.kind === 'image' && f.ref?.digest ? [`${f.ref.name}@${f.ref.digest}`] : []))));
     for (const e of parsed.errors) {
       rows.push({ file: rel, line: Number(/^line (\d+)/.exec(e)?.[1] ?? 0), image: '—', cooldown: '—', grype: '—', problems: ['cannot read this line (see log)'], notes: [] });
       error(safeText(e.replace(/^line (\d+): /, `${rel}:$1: `)), join(wd, rel));
@@ -147,6 +159,56 @@ export async function dockerGate(o: GateOpts): Promise<{ rows: ImageRow[]; fatal
   const grype = () =>
     (installed ??= installGrype(deps.fetch, deps.exec, deps.fs, `${env.RUNNER_TEMP || tmpdir()}/decant-grype`, grypeArch(env.DECANT_GRYPE_PLATFORM || process.platform, env.DECANT_GRYPE_ARCH || process.arch)).then((g) => g.bin));
   const grypeEnvs = grypeEnv(`${env.RUNNER_TEMP || tmpdir()}/decant-grype-db`);
+  const replacedScans = new Map<string, Promise<GrypeResult | null>>();
+  /** A replaced base digest's Grype result (scanned once per run, no verdict stored), or null on a scan error. */
+  const scanReplaced = (name: string, digest: string, platform?: string) => {
+    const k = `${name}@${digest}`;
+    let s = replacedScans.get(k);
+    if (!s) {
+      s = grype()
+        .then((bin) => scanImage(deps.exec, bin, name, digest, grypeEnvs, platform))
+        .catch((e: unknown) => {
+          warning(`${safe(k)}: replaced digest not scanned: ${safeText((e as Error).message).slice(0, 200)}`);
+          return null;
+        });
+      replacedScans.set(k, s);
+    }
+    return s;
+  };
+  /**
+   * The digests of the same repository that `c` replaces: at base in a Dockerfile that uses `c`, and no longer
+   * in that file's new version. Empty when it replaces nothing (a new image, or the old digest is still used).
+   */
+  const replaced = (c: Candidate): string[] => {
+    const out = new Set<string>();
+    for (const u of c.uses) {
+      for (const dg of baseDigests.get(u.file)?.get(c.name) ?? []) {
+        if (dg !== c.digest && !headDigests.get(u.file)?.has(`${c.name}@${dg}`)) out.add(dg);
+      }
+    }
+    return [...out];
+  };
+  /**
+   * The security-fix exemption: the ids of fixable High/Critical findings that `c` removes, when it replaces a
+   * digest of the same repository, removes at least one such finding from every digest it replaces, and adds no
+   * High/Critical finding any of them lacks. Null otherwise, or when a replaced digest cannot be scanned.
+   */
+  const securityFix = async (c: Candidate, after: GrypeResult): Promise<string[] | null> => {
+    const olds = replaced(c);
+    if (!olds.length) return null;
+    const afterIds = new Set(after.findings.map((f) => f.id));
+    const removed = new Set<string>();
+    for (const dg of olds) {
+      const before = await scanReplaced(c.name, dg, c.platform);
+      if (before === null) return null;
+      const fixes = before.failing.filter((f) => !afterIds.has(f.id));
+      if (!fixes.length) return null;
+      const had = new Set(before.findings.map((f) => `${f.id}\u0000${f.package}`));
+      if (after.findings.some((f) => isSerious(f) && !had.has(`${f.id}\u0000${f.package}`))) return null;
+      for (const f of fixes) removed.add(f.id);
+    }
+    return [...removed];
+  };
 
   for (const c of list) {
     const id = formatPackageId({ eco: 'docker', name: c.name, version: c.digest });
@@ -168,23 +230,40 @@ export async function dockerGate(o: GateOpts): Promise<{ rows: ImageRow[]; fatal
     else if (d.clock === 'unverified') {
       row.cooldown = 'not verified';
       row.problems.push(`decant could not verify this digest in the registry (${safeText(d.note ?? 'unknown')}); it stays in cooldown until it can`);
-    } else {
-      row.cooldown = `until ${fmtTime(d.eligibleAt!)}`;
-      row.problems.push(`waiting for cooldown until ${fmtTime(d.eligibleAt!)} (first seen by decant ${fmtTime(d.firstSeen!)}${d.clock === 'project' ? ', this project only' : ''})`);
     }
+    // In cooldown (a verified clock): decided after the Grype scan, which may show it is a security fix.
+    const cooling = d.decision === 'cooldown' && d.clock !== 'unverified';
+    const cooldownProblem = () =>
+      `waiting for cooldown until ${fmtTime(d.eligibleAt!)} (first seen by decant ${fmtTime(d.firstSeen!)}${d.clock === 'project' ? ', this project only' : ''})`;
+    if (cooling) row.cooldown = `until ${fmtTime(d.eligibleAt!)}`;
 
     const cached = await client.getVerdicts(id);
     if (cached.some((v) => v.result === 'malicious')) row.problems.push(`malicious (${cached.filter((v) => v.result === 'malicious').map((v) => safe(v.scanner)).join(', ')})`);
 
     const registry = c.name.slice(0, c.name.indexOf('/'));
     if (!isKnownRegistry(registry)) {
+      if (cooling) row.problems.push(cooldownProblem());
       row.grype = 'not scanned';
       if (d.allowed) row.notes.push(`registry ${safe(registry)} is not scannable; accepted by an allow entry`);
       else row.problems.push(`not scannable: decant scans Docker Hub and ghcr.io images only; add an allow entry for ${safe(id)} to accept it`);
       continue;
     }
     try {
-      const res = await scanImage(deps.exec, await grype(), c.name, c.digest, grypeEnvs, c.platform);
+      let res: GrypeResult;
+      try {
+        res = await scanImage(deps.exec, await grype(), c.name, c.digest, grypeEnvs, c.platform);
+      } catch (e) {
+        if (cooling) row.problems.push(cooldownProblem());
+        throw e;
+      }
+      if (cooling) {
+        const fix = await securityFix(c, res).catch(() => null);
+        if (fix) {
+          const more = fix.length > MAX_LISTED ? `, +${fix.length - MAX_LISTED} more` : '';
+          row.cooldown = 'skipped (security fix)';
+          row.notes.push(`cooldown skipped: security fix (removes ${fix.slice(0, MAX_LISTED).map(safe).join(', ')}${more})`);
+        } else row.problems.push(cooldownProblem());
+      }
       const v = grypeVerdict(res);
       await client.putVerdict({ package: id, scanner: 'grype', scannerVersion: GRYPE_VERSION, result: v.result, details: v.details });
       row.grype = res.failing.length ? `${res.failing.length} fixable High/Critical` : res.unfixed.length ? `${res.unfixed.length} High/Critical, no fix` : 'clean';

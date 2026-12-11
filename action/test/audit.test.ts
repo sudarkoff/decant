@@ -1529,12 +1529,43 @@ describe('audit: base images', () => {
     expect(h.autoMerges).toEqual([]);
   });
 
-  it('the newer digest is still in cooldown → no PR, summary says when', async () => {
-    const { w } = world({ decision: { decision: 'cooldown', eligibleAt: '2026-11-25T00:00:00.000Z' }, grype: { [OLD]: [match('CVE-2026-1', 'Critical', ['3.1'])] } });
+  it('the newer digest is still in cooldown and is no security fix → no PR, summary says when', async () => {
+    const cooling = { decision: 'cooldown', eligibleAt: '2026-11-25T00:00:00.000Z' };
+    for (const grype of [
+      { [OLD]: [match('CVE-2026-1', 'Critical', ['3.1'])], [NEW]: [match('CVE-2026-1', 'Critical', ['3.1'])] }, // fixes nothing
+      { [OLD]: [match('CVE-2026-1', 'Critical', [])] }, // removes a finding that had no fix
+      { [OLD]: [match('CVE-2026-1', 'Critical', ['3.1'])], [NEW]: [match('CVE-2026-5', 'High', ['9'])] }, // introduces one
+    ]) {
+      const { w } = world({ decision: cooling, grype });
+      const h = harness(w);
+      expect(await h.run()).toBe(0);
+      expect(h.prs).toEqual([]);
+      expect(h.summary()).toContain('newer digest waiting (cooldown until 2026-11-25)');
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('a cooldown candidate that fixes a fixable Critical and introduces nothing is bumped (security fix)', async () => {
+    const { w } = world({
+      decision: { decision: 'cooldown', eligibleAt: '2026-11-25T00:00:00.000Z' },
+      grype: { [OLD]: [match('CVE-2026-1', 'Critical', ['3.1'])] },
+    });
     const h = harness(w);
     expect(await h.run()).toBe(0);
-    expect(h.prs).toEqual([]);
-    expect(h.summary()).toContain('newer digest waiting (cooldown until 2026-11-25)');
+    expect(h.prs).toHaveLength(1);
+    expect(h.written()).toEqual({ Dockerfile: `# a comment\nFROM node:22@${NEW} AS build\nRUN true\nFROM build\n` });
+    expect(h.summary()).toContain('bump fixes CVE-2026-1 (cooldown skipped: security fix; cooldown until 2026-11-25)');
+  });
+
+  it('an unverified or blocked newer digest is never bumped, whatever it fixes', async () => {
+    for (const decision of [{ decision: 'cooldown', clock: 'unverified', eligibleAt: null }, { decision: 'blocked' }]) {
+      const { w } = world({ decision, grype: { [OLD]: [match('CVE-2026-1', 'Critical', ['3.1'])] } });
+      const h = harness(w);
+      expect(await h.run()).toBe(0);
+      expect(h.prs).toEqual([]);
+      expect(h.summary()).toContain('newer digest waiting');
+      vi.restoreAllMocks();
+    }
   });
 
   it('a newer digest that fixes nothing High/Critical is not proposed; an up-to-date tag is just re-scanned', async () => {
